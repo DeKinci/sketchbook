@@ -361,17 +361,16 @@ describe("unit-grained glue engine", () => {
     expect(cluster).toEqual(["a", "b", "p"]); // seed expands to unit; massless stroke follows
   });
 
-  it("unit weight is union-AABB area: an all-stroke group is an OBJECT (drags a smaller box, blocks a lone stroke seed)", () => {
-    // Two strokes grouped: union AABB 100×100 = weight 10000; a small box glued on.
+  it("unit weight is union-AABB area: an all-stroke group is an OBJECT (carries a smaller box lying on it, can't be carried by it)", () => {
+    // Two strokes grouped: union AABB 100×100 = weight 10000; a small box lies ON p1.
     let s = seeded([
       pen("p1", [0, 0, 100, 10]),
       pen("p2", [0, 90, 100, 100]),
-      box("sm", { x: 100, y: 40, width: 20, height: 20, attach: { id: "p1", kind: "box", ax: 1, ay: 0.5, dx: 10, dy: 35 } }),
+      box("sm", { x: 40, y: 0, width: 20, height: 20 }),
     ]);
     s = grouped(s, ["p1", "p2"], "g1");
-    // Wire the small box's edge target: attach stays inbound (sm → p1 member).
     const fromGroup = moveClusterIds(s.shapes, ["p1"]).sort();
-    expect(fromGroup).toEqual(["p1", "p2", "sm"]); // group (10000) drags the box (400)
+    expect(fromGroup).toEqual(["p1", "p2", "sm"]); // group (10000) carries the box (400)
     const fromBox = moveClusterIds(s.shapes, ["sm"]).sort();
     expect(fromBox).toEqual(["sm"]); // box (400) can't pull the group (10000)
   });
@@ -385,12 +384,13 @@ describe("unit-grained glue engine", () => {
     expect(moveClusterIds(s.shapes, ["a1"]).sort()).toEqual(["a1", "a2"]); // equal-weight neighbor blocked
   });
 
-  it("group↔group glue drags the LIGHTER whole unit via a single member edge", () => {
+  it("group↔group ⌘-attachment brings the follower's WHOLE unit via a single member edge", () => {
     let s = seeded([box("a1"), box("a2", { x: 60 }), box("b1", { x: 200, width: 20, height: 15 }), box("b2", { x: 230, width: 20, height: 15 })]);
     s = grouped(s, ["a1", "a2"], "ga");
     s = grouped(s, ["b1", "b2"], "gb"); // smaller union AABB
-    s = { ...s, shapes: s.shapes.map((sh) => (sh.id === "b1" ? ({ ...sh, attach: { id: "a2", kind: "box", ax: 1, ay: 0.5, dx: 110, dy: 0 } } as Shape) : sh)) };
+    s = { ...s, shapes: s.shapes.map((sh) => (sh.id === "b1" ? ({ ...sh, attach: { id: "a2", kind: "box", ax: 1, ay: 0.5, dx: 110, dy: 0, explicit: true } } as Shape) : sh)) };
     expect(moveClusterIds(s.shapes, ["a1"]).sort()).toEqual(["a1", "a2", "b1", "b2"]);
+    expect(moveClusterIds(s.shapes, ["b2"]).sort()).toEqual(["b1", "b2"]); // directed: never pulls its target
   });
 
   it("containedIds admits WHOLE units only when ALL members are inside, via member boxes", () => {
@@ -436,12 +436,12 @@ describe("unit-grained glue engine", () => {
     // we just verify the reattach invariants directly on a moved unit.
     s = drawReducer(s, { type: "beginGesture" });
     s = drawReducer(s, { type: "translateShapes", ids: ["a", "b"], dx: 0, dy: 0 });
-    s = drawReducer(s, { type: "reattach", ids: ["a", "b"] });
+    s = drawReducer(s, { type: "reattach", ids: ["a", "b"], explicitAttach: true });
     s = drawReducer(s, { type: "endGesture" });
     const withAttach = s.shapes.filter((sh) => sh.groupPath && sh.attach);
     expect(withAttach).toHaveLength(1); // ≤1 outward edge per unit
     expect(withAttach[0].id).toBe("b"); // stamped on the touching member
-    expect(withAttach[0].attach).toMatchObject({ id: "N" }); // nearest contact
+    expect(withAttach[0].attach).toMatchObject({ id: "N", explicit: true }); // nearest contact
   });
 
   it("a stayer whose parent departed re-judges from its spot (keep new neighbor or drop)", () => {
@@ -527,14 +527,14 @@ describe("scaleUnit", () => {
       box("a", { x: 100, y: 100, width: 40, height: 30 }),
       box("b", { x: 160, y: 100, width: 40, height: 30 }),
       // Outsider glued onto member a's left edge (center 75 = anchor 100 - 25).
-      box("f", { x: 60, y: 100, width: 30, height: 30, attach: { id: "a", kind: "box", ax: 0, ay: 0.5, dx: -25, dy: 0 } }),
+      box("f", { x: 60, y: 100, width: 30, height: 30, attach: { id: "a", kind: "box", ax: 0, ay: 0.5, dx: -25, dy: 0, explicit: true } }),
     ]);
     s = grouped(s, ["a", "b"], "g1");
     s = drawReducer(s, { type: "beginGesture" });
     s = drawReducer(s, { type: "scaleUnit", ids: ["a"], factor: 2, origin: { x: 100, y: 100 } });
     s = drawReducer(s, { type: "endGesture" });
     const f = byId(s, "f");
-    expect(f.attach).toMatchObject({ id: "a", ax: 0 }); // kept + refreshed
+    expect(f.attach).toMatchObject({ id: "a", ax: 0, explicit: true }); // kept + refreshed, kind preserved
     // The follower rode the scaling border leftward (anchor ax=0 stays at x=100)…
     expect(boundingBox(f)).toMatchObject({ x: 60, y: 115 }); // dy re-anchored to the new mid-height
   });
@@ -805,7 +805,7 @@ describe("stretchUnit (side-anchor disproportional resize)", () => {
     s = drawReducer(s, { type: "select", ids: ["b"] });
     s = drawReducer(s, { type: "beginGesture" });
     s = drawReducer(s, { type: "translateShapes", ids: ["b"], dx: 1, dy: 0 });
-    s = drawReducer(s, { type: "reattach", ids: ["b"] });
+    s = drawReducer(s, { type: "reattach", ids: ["b"], explicitAttach: true });
     s = drawReducer(s, { type: "endGesture" });
     expect(byId(s, "b").attach?.id).toBe("a");
     s = grouped(s, ["a", "b"], "g1");
@@ -817,16 +817,16 @@ describe("stretchUnit (side-anchor disproportional resize)", () => {
     s = drawReducer(s, { type: "endGesture" });
     const stretched = byId(s, "b").dormant?.find((d) => d.gid === "g1");
     expect(stretched!.attach!.kind === "box" && stretched!.attach!.dx).toBeCloseTo(dx0 * 3, 5);
-    // Ungroup restores the edge live (into the empty slot) at the stretched offset.
+    // Ungroup restores the edge live (into the empty slot) at the stretched offset, still explicit.
     s = drawReducer(s, { type: "select", ids: ["a", "b"] });
     s = drawReducer(s, { type: "ungroup" });
-    expect(byId(s, "b").attach?.id).toBe("a");
+    expect(byId(s, "b").attach).toMatchObject({ id: "a", explicit: true });
   });
 
   it("an outside follower glued to a member rides the stretch to its ANCHOR on the stretched box (reflow + re-judge)", () => {
     let s = grp();
     // Attach an outside note under r2 through the real drag path.
-    s = drawReducer(s, { type: "addShapes", shapes: [box("note", { x: 205, y: 132, width: 30, height: 20 })], detectAttach: true });
+    s = drawReducer(s, { type: "addShapes", shapes: [box("note", { x: 205, y: 132, width: 30, height: 20 })], detectAttach: true, explicitAttach: true });
     expect(byId(s, "note").attach?.id).toBe("r2");
     const att0 = byId(s, "note").attach!; // the PRE-stretch record the reflow rides
     expect(att0.kind).toBe("box");

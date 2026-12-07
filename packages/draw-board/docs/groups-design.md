@@ -47,34 +47,56 @@ full element-cache + index + static-bitmap rebuild frame. Accepted.
 
 ## UNIT-GRAINED GLUE ENGINE (the real work — was wrongly "free" in v1)
 
+**The glue rule** (current): pieces that merely touch stay independent. Two
+things carry a piece along on a move:
+- **Overlap riding** — geometric, never stored: a piece lying ON another
+  (reaching ≥ `OVERLAP_DEPTH` = 12 logical px into it on both axes, capped per
+  axis at half the narrower piece) rides it when the other is heavier; full
+  containment always rides.
+- **Explicit (⌘/Ctrl) attachment** — a stored `attach` edge flagged
+  `explicit`, made by a ⌘/Ctrl-held drop or draw finish against a border (inside
+  or outside), a double-click caption, or a migrated label. DIRECTED: the
+  follower follows its target whatever their sizes, never the reverse. Sticky:
+  re-dropped within reach of the same target without ⌘ it stays; dragged out of
+  reach it detaches.
+Unflagged stored edges (a text fully inside a container; legacy glue) never
+drag.
+
 The surface answer stands: detection stays member-grained (union of member
 surfaces — precise concave coverage, no hulls). But *follow* mechanics must be
 rewritten unit-grained. The functions being rewritten, explicitly:
 
-- **`attachAdjacency` → unit graph.** Nodes = root units. Any attach edge
-  touching any member connects the two UNITS.
+- **`explicitIndex` → unit graph.** Nodes = root units. Any EXPLICIT attach
+  edge from a member of A to a member of B makes unit A a follower of unit B
+  (directed).
 - **`moveClusterIds` → unit BFS.** Seeds expand to full units; admission is
-  atomic per unit; threshold compares **unit weights**. Unit weight = area of
-  the unit's union AABB (a stroke-only MANUAL group is an object, not massless;
-  overlap isn't double-counted). **Exception — auto doodle clusters** (a pen
-  started on a pen, `isDoodleGid` root): massless like their member strokes, so a
-  multi-stroke annotation still follows the shape it's drawn on. Equal-size
-  separability law applies at unit grain. `containedIds`: a unit is contained only if ALL members are inside;
+  atomic per unit. From every admitted unit it admits its explicit followers
+  (ungated), units lying on it that are lighter (overlap riding — compares
+  **unit weights**, member-pair overlap), and its contained units. Unit weight =
+  area of the unit's union AABB (a stroke-only MANUAL group is an object, not
+  massless; overlap isn't double-counted). **Exception — auto doodle clusters**
+  (a pen started on a pen, `isDoodleGid` root): massless like their member
+  strokes, so a multi-stroke annotation still rides the shape it's drawn on.
+  Equal-size separability law applies at unit grain. The units the SEEDS
+  ⌘-follow are never admitted by overlap/containment (a dragged follower leaves
+  its target). `containedIds`: a unit is contained only if ALL members are inside;
   a unit contains only via its members' boxes (not hull air) — v1: containment
   checks against member boxes individually, containee = whole units.
 - **`reflowAttachments` → moves UNITS rigidly.** When a follower's anchor
   fires, `offsetShape` applies to every member of the follower's unit.
 - **`reattach` → unit-aware stamping.** After a unit move, outward detection
-  runs per member against non-members, but at most ONE outward edge per unit
-  survives (nearest contact); it's stored on the touching member and owned by
-  the unit. Grouped members are never stamped as lone followers.
-- **Group↔group glue works** by construction: an edge from member(A)→member(B)
-  connects unit(A)→unit(B) in the unit graph.
+  runs per member against non-members (⌘/Ctrl held: explicit detection, for the
+  dragged units only; otherwise sticky keep-or-drop of an explicit edge, else
+  the text-inside bond), but at most ONE outward edge per unit survives (nearest
+  contact); it's stored on the touching member and owned by the unit. Grouped
+  members are never stamped as lone followers.
+- **Group↔group glue works** by construction: an explicit edge from
+  member(A)→member(B) makes unit(A) follow unit(B) in the unit graph.
 
 **On group creation**: members' existing outward edges (attach + connector
 binds to non-members) are **severed** — and honestly: severing lasts *until
-the next move*, since a still-touching neighbor re-glues via the unit-grained
-reattach on the first drag; undo restores exactly. Internal edges crossing
+the next ⌘/Ctrl-held drop* against a neighbor, which re-attaches via the
+unit-grained reattach; undo restores exactly. Internal edges crossing
 between the forming group's child units move to a **level-keyed dormant
 stash**:
 
@@ -186,8 +208,9 @@ The view additionally gates affordances: Transformer never attaches to a
 deep-selected member (`soleResizable` requires a singleton unit), and
 double-click crop on a grouped image doesn't open the overlay.
 
-**Draw-on-group**: new strokes never auto-join a group; endDraw attach
-detection may glue the NEW shape to a member (inbound — rides the unit).
+**Draw-on-group**: new strokes never auto-join a group; a ⌘/Ctrl-finished
+draw may attach the NEW shape to a member (inbound — follows the unit), and a
+stroke drawn ON a member rides the unit by overlap.
 
 ## ⌘G exact semantics
 
@@ -226,7 +249,7 @@ carries the minted `gid` in its payload (ids-from-the-view law).
 ## Phases
 
 1. Model + glue engine: groupPath, derived unit index (identity-diffed),
-   dormant-edge transform, unit-grained `attachAdjacency`/`moveClusterIds`/
+   dormant-edge transform, unit-grained `explicitIndex`/`moveClusterIds`/
    `containedIds`/`reflowAttachments`/`reattach`, `groupSelection`/`ungroup`
    actions with gesture guards, edit guards, `scaleUnit` with the full bake
    list + inbound re-judge. Pure; the heaviest test surface of the feature.
@@ -241,7 +264,7 @@ carries the minted `gid` in its payload (ids-from-the-view law).
 ## Decisions taken in review (flag if you disagree)
 
 - Groups CAN initiate glue and glue to each other (unit-owned outward edge,
-  max one per unit) — chosen over "glue-inert groups" to honor rule 2.
+  max one per unit; ⌘/Ctrl-made) — chosen over "glue-inert groups" to honor rule 2.
 - Unit weight = union-AABB area (not member-sum: overlap double-counts; not
   massless-if-strokes: a manual group is an object). Auto doodle clusters
   (`isDoodleGid` root) are the exception — massless, like their member strokes.

@@ -163,6 +163,7 @@ export function DrawCanvas({
   editingId,
   croppingId,
   onTextClick,
+  glueKeyHeld = false,
   onEditText,
   onCropImage,
   onCropApply,
@@ -197,8 +198,14 @@ export function DrawCanvas({
   editing: boolean;
   /** A text shape currently being edited (hidden under the textarea), or null. */
   editingId: string | null;
-  /** Place + edit a new standalone text at these logical coords (text tool). */
-  onTextClick: (x: number, y: number, captionOf?: string) => void;
+  /** Place + edit a new standalone text at these logical coords (text tool).
+   *  `explicitAttach` = ⌘/Ctrl was held at the placing click (attach the text to
+   *  a border it touches when it commits). */
+  onTextClick: (x: number, y: number, captionOf?: string, explicitAttach?: boolean) => void;
+  /** ⌘/Ctrl is held, as seen by the editor root's key events. Pointer events
+   *  refresh it too (the latest observation wins) — it drives the ⌘-attach glow
+   *  and the explicit attach at a drop / draw finish. */
+  glueKeyHeld?: boolean;
   /** Reopen an existing text shape for editing. */
   onEditText: (id: string) => void;
   /** An image currently in crop mode (rendered by the crop overlay), or null. */
@@ -236,14 +243,31 @@ export function DrawCanvas({
   // Live centerline alignment guides (drawn while a drag/resize snaps); empty
   // when nothing is aligned. Transient view state — never persisted.
   const [snapGuides, setSnapGuides] = useState<SnapGuide[]>([]);
+  // The ⌘/Ctrl "glue modifier": the latest state seen on a key event (the
+  // editor root, via `glueKeyHeld`) or a pointer event. Read during the drag and
+  // at release — NEVER at pointer-down (⌘-click on a group member deep-selects).
+  // The ref feeds the release commit; the state re-renders the glow.
+  const [glueHeld, setGlueHeld] = useState(false);
+  const glueRef = useRef(false);
+  const noteGlue = (held: boolean) => {
+    if (glueRef.current === held) return;
+    glueRef.current = held;
+    setGlueHeld(held);
+  };
+  useEffect(() => noteGlue(glueKeyHeld), [glueKeyHeld]);
+  const noteGlueOf = (evt: Event) => {
+    if ("metaKey" in evt) noteGlue(!!((evt as MouseEvent).metaKey || (evt as MouseEvent).ctrlKey));
+  };
   const marqueeStart = useRef<{ x: number; y: number } | null>(null);
   // `origin`/`targets` are captured once at press: the moving cluster's start
   // bounds and every OTHER unit's box (snap candidates, frozen for the drag).
   // `applied` is the snap-adjusted cumulative delta already dispatched, so each
-  // move sends only the increment.
+  // move sends only the increment. `seeds` = what was grabbed (the ⌘-attach at
+  // drop applies to these only); `ids` = the whole moving cluster.
   const moveRef = useRef<{
     last: { x: number; y: number };
     downAt: { x: number; y: number };
+    seeds: string[];
     ids: string[];
     origin: Box;
     targets: Box[];
@@ -766,12 +790,14 @@ export function DrawCanvas({
       const m = moveRef.current;
       if (m.last.x !== m.downAt.x || m.last.y !== m.downAt.y) {
         suppressDbl(); // a real drag, not a click
-        // Re-detect attachments for what was dragged (attach if dropped
-        // edge-to-edge with a shape, detach if dragged away). The glue distance
-        // is zoom-scaled: "touching" is judged on SCREEN. ONLY on a real drag —
-        // a zero-distance click must not re-judge glue: nothing moved, and the
-        // stayer-rejudge would DROP a distant follower's bond on a mere click.
-        dispatch({ type: "reattach", ids: m.ids, distScale: sPx(1) });
+        // Re-judge attachments for what was dragged: with ⌘/Ctrl held at the
+        // drop the grabbed pieces attach to a border they touch; without it an
+        // attached piece stays attached only while still in reach of its target.
+        // The glue distance is zoom-scaled: "touching" is judged on SCREEN. ONLY
+        // on a real drag — a zero-distance click must not re-judge glue: nothing
+        // moved, and the stayer-rejudge would DROP a distant follower's bond on a
+        // mere click.
+        dispatch({ type: "reattach", ids: m.ids, seedIds: m.seeds, explicitAttach: glueRef.current, distScale: sPx(1) });
       }
       dispatch({ type: "endGesture" });
       moveRef.current = null;
@@ -798,7 +824,7 @@ export function DrawCanvas({
     marqueeStart.current = null;
     // Degenerate threshold: 2 SCREEN px (a click-no-drag at any zoom); glue
     // distances likewise screen-scaled.
-    if (state.draftId) dispatch({ type: "endDraw", minSize: sPx(2), distScale: sPx(1) });
+    if (state.draftId) dispatch({ type: "endDraw", minSize: sPx(2), distScale: sPx(1), explicitAttach: glueRef.current });
   };
 
   // ── Gesture completion beyond the stage ─────────────────────────────────────
@@ -842,6 +868,8 @@ export function DrawCanvas({
   // through this ref instead of re-subscribing.
   const endOutsideRef = useRef(endOutside);
   endOutsideRef.current = endOutside;
+  const noteGlueRef = useRef(noteGlueOf);
+  noteGlueRef.current = noteGlueOf;
   useEffect(() => {
     // An `up` INSIDE the stage is Konva's — `onStageUp` already ran. Cancels are
     // never skipped that way: Konva routes `touchcancel` to a shape-only
@@ -850,6 +878,7 @@ export function DrawCanvas({
       const content = stageRef.current?.content;
       const target = e.target;
       if (content && target instanceof Node && content.contains(target)) return;
+      noteGlueRef.current(e); // the release's own ⌘/Ctrl decides the attach
       endOutsideRef.current();
     };
     const onCancel = () => endOutsideRef.current();
@@ -969,16 +998,16 @@ export function DrawCanvas({
       if (!selected.has(hit.id)) dispatch({ type: "select", ids: [hit.id] });
       else if (selectedIds.length === 1 && units.isGroupedMember(hit.id)) dispatch({ type: "select", ids: [hit.id] });
       dispatch({ type: "beginGesture" });
-      // Followers ride by INCLUSION: the size-gated attach cluster ("largest drags
-      // smallest") plus every dragged container's contents (moveClusterIds folds in
-      // containment). The reducer freezes anything left out of this set.
+      // Followers ride by INCLUSION: explicit ⌘-followers, lighter pieces lying on
+      // the dragged ones (overlap riding) and every dragged container's contents
+      // (moveClusterIds). The reducer freezes anything left out of this set.
       const clusterIds = moveClusterIds(shapes, ids);
       const clusterSet = new Set(clusterIds);
       // Snap candidates captured now (frozen for the drag) — the move loop just
       // measures the cluster's centerlines against them.
       const targets = snapTargetsExcluding(clusterSet);
       const origin = contentBounds(shapes.filter((sh) => clusterSet.has(sh.id))) ?? { x: p.x, y: p.y, width: 0, height: 0 };
-      moveRef.current = { last: p, downAt: p, ids: clusterIds, origin, targets, applied: { dx: 0, dy: 0 } };
+      moveRef.current = { last: p, downAt: p, seeds: ids, ids: clusterIds, origin, targets, applied: { dx: 0, dy: 0 } };
       onMoveGesture?.({
         ids: moveRef.current.ids,
         cancel: () => {
@@ -993,7 +1022,7 @@ export function DrawCanvas({
     const { x, y } = logicalPointer(e);
     if (!insideDoc({ x, y })) return; // bounded/fixed: ink starts inside the box
     if (tool === "text") {
-      onTextClick(x, y);
+      onTextClick(x, y, undefined, "metaKey" in e.evt && (e.evt.metaKey || e.evt.ctrlKey));
       return;
     }
     const id = newId();
@@ -1019,6 +1048,7 @@ export function DrawCanvas({
 
   const onStageMove = (e: KonvaEventObject<MouseEvent | TouchEvent>) => {
     if (croppingId) return;
+    noteGlueOf(e.evt);
     // Backstop under the window watcher above: for MOUSE events, moving with no
     // buttons down means whatever gesture was live already ended — settle it
     // instead of letting it run under bare hover (an armed eraser would
@@ -1091,7 +1121,8 @@ export function DrawCanvas({
     else dispatch({ type: "updateDraw", point: { x, y } });
   };
 
-  const onStageUp = () => {
+  const onStageUp = (e?: KonvaEventObject<MouseEvent | TouchEvent>) => {
+    if (e) noteGlueOf(e.evt); // the release's own ⌘/Ctrl decides the attach
     if (panRef.current) {
       endPan(); // startPan already broke the click pair
       return;
@@ -1311,6 +1342,8 @@ export function DrawCanvas({
   // Highlight what a to-be-drawn/moved thing would bind or attach to — while
   // drawing (line endpoints, or a box's own attach), and while just hovering with
   // any binding tool in hand. All glue distances are zoom-scaled (screen-true).
+  // Attach glows (box/pen drafts, box-tool hover, a move's drop) show ONLY while
+  // ⌘/Ctrl is held — without it nothing attaches; line/arrow binds always show.
   // Each target carries its BOND KIND ({@link GlueGlow}) so the chrome can light
   // exactly what will glue: the pinned edge(s), an ellipse arc, or — for a body
   // bind — the whole frame. Centered containment adds no entry at all.
@@ -1337,12 +1370,12 @@ export function DrawCanvas({
       if (id) bindHighlights.set(id, { kind: "body" });
     }
   } else if (draft && (draft.type === "rect" || draft.type === "ellipse" || draft.type === "diamond")) {
-    const at = attachAt(draft, glueNear(boundingBox(draft)), sPx(1));
+    const at = glueHeld ? attachAt(draft, glueNear(boundingBox(draft)), sPx(1), true) : undefined;
     const g = at && glowOf(at);
     if (g) bindHighlights.set(at!.id, g);
   } else if (draft && draft.type === "pen") {
-    // A scribble drawn along a shape's edge attaches on release — preview it too.
-    const at = attachAt(draft, glueNear(boundingBox(draft)).filter((s) => s.id !== draft.id), sPx(1));
+    // A scribble finished along a shape's edge with ⌘/Ctrl attaches — preview it too.
+    const at = glueHeld ? attachAt(draft, glueNear(boundingBox(draft)).filter((s) => s.id !== draft.id), sPx(1), true) : undefined;
     const g = at && glowOf(at);
     if (g) bindHighlights.set(at!.id, g);
   } else if (!state.draftId && hover) {
@@ -1354,7 +1387,7 @@ export function DrawCanvas({
     if (tool === "line" || tool === "arrow" || tool === "darrow") {
       const id = nearestBindableId(hover, hoverNear, "", BIND_DISTANCE * sPx(1));
       if (id) bindHighlights.set(id, { kind: "body" });
-    } else if (tool === "rect" || tool === "ellipse" || tool === "diamond") {
+    } else if (glueHeld && (tool === "rect" || tool === "ellipse" || tool === "diamond")) {
       const id = nearestEdgeBindableId(hover, hoverNear, "", EDGE_TOUCH * sPx(1));
       const target = id ? shapes.find((s) => s.id === id) : undefined;
       if (target) {
@@ -1371,19 +1404,22 @@ export function DrawCanvas({
       }
     }
   }
-  // While dragging shape(s), highlight what they'd attach to on drop — nearest
-  // VISIBLE bond only, mirroring reattach's ≤1-outward-edge-per-unit rule. Skip
-  // a member whose `attach` points INTRA-cluster — reattach keeps that edge
+  // While dragging shape(s) with ⌘/Ctrl held, highlight what they'd attach to
+  // on drop — nearest VISIBLE bond only, mirroring reattach's ≤1-outward-edge-
+  // per-unit rule, for the GRABBED pieces only (riders never ⌘-attach). Skip a
+  // member whose `attach` points INTRA-cluster — reattach keeps that edge
   // verbatim (the parent rode along), so there's nothing new to glue. A
   // centered-containment bond doesn't compete: it draws nothing, and letting it
   // win the race would hide a real edge bond another member is about to make.
-  if (moveRef.current) {
+  if (moveRef.current && glueHeld) {
     const moving = new Set(moveRef.current.ids);
+    const seedRoots = new Set(moveRef.current.seeds.map((id) => units.rootOf(id) ?? id));
     let best: { id: string; glow: GlueGlow; gap: number } | null = null;
     for (const id of moveRef.current.ids) {
+      if (!seedRoots.has(units.rootOf(id) ?? id)) continue;
       const sh = shapes.find((s) => s.id === id);
       if (!sh || (sh.attach && moving.has(sh.attach.id))) continue;
-      const at = attachAt(sh, glueNear(boundingBox(sh)).filter((o) => !moving.has(o.id)), sPx(1));
+      const at = attachAt(sh, glueNear(boundingBox(sh)).filter((o) => !moving.has(o.id)), sPx(1), true);
       if (!at) continue;
       const glow = glowOf(at);
       if (!glow) continue;

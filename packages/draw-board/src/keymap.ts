@@ -37,6 +37,7 @@ export const DRAW_KEYMAP: DrawShortcut[] = [
   { keys: ["0"], description: "Size medium / natural — reset (the middle dot)" },
   { keys: ["`", "shift+`"], description: "Cycle color (⇧ backwards)" },
   { keys: ["space"], description: "Hold to pan" },
+  { keys: ["mod"], keyLabel: "⌘ / Ctrl (hold)", description: "While dropping, drawing or placing: attach to the border it touches — it then follows that piece" },
   { keys: ["mod+=", "mod+-"], description: "Zoom in / out (infinite canvas)" },
   { keys: ["mod+0"], description: "Fit content (infinite canvas)" },
   { keys: ["escape"], description: "Step back: tool → selection → close" },

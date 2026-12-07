@@ -25,25 +25,33 @@ export const SHAPE_TOOLS = ["pen", "rect", "ellipse", "diamond", "line", "arrow"
 export type ShapeTool = (typeof SHAPE_TOOLS)[number];
 export const isShapeTool = (t: Tool): t is ShapeTool => (SHAPE_TOOLS as readonly Tool[]).includes(t);
 
-/** A shape attached to ONE parent shape (edge/corner-touching). The edge is STORED
- *  single-parent (child→parent) but is SEMANTICALLY UNDIRECTED for propagation:
- *   - MOVE follows are size-gated from the grabbed seed ("largest drags smallest",
- *     {@link moveClusterIds}) — a heavier node blocks its subtree; strokes are
- *     massless (always follow, never pull); grabbing the smaller of a pair detaches
- *     it. What you grab always moves and wins.
- *   - RESIZE follows are DIRECTION-AGNOSTIC and ungated (§2.5): the neighbor tracks
- *     the moving side whether the edge is `n.attach = S` or `S.attach = n` (an
- *     inverted anchor is synthesized for the latter), and the resized shape's own
- *     anchor is refreshed at the end (no snap-back).
- *   - CREATION paths auto-attach (pen strokes / placed text+images against a shape;
- *     paste preserves intra-batch glue).
+/** A shape attached to ONE parent shape, stored child→parent. Two kinds:
+ *   - EXPLICIT (`explicit: true`) — a deliberate attachment: made by a ⌘/Ctrl-held
+ *     drop or draw finish against a border (inside or OUTSIDE it), a double-click
+ *     caption, or a migrated legacy label. It is DIRECTED for moves: dragging the
+ *     target brings the follower, whatever their sizes ({@link moveClusterIds});
+ *     dragging the follower alone never pulls the target. A follower re-dropped
+ *     within reach of the same target stays attached (sticky); dragged out of
+ *     reach, it detaches.
+ *   - AUTO (no flag) — only the bond of a text fully inside a container (it keeps
+ *     its seam offset through parent resizes; it moves with the parent because it
+ *     is contained). Legacy proximity glue from old boards also reads as auto: it
+ *     never drags anything on a move, and drops on its holder's next re-judge.
+ *  Nothing else glues automatically: pieces that merely touch stay independent,
+ *  and OVERLAP riding is geometric, never stored ({@link OVERLAP_DEPTH}).
+ *   - RESIZE follows (§2.5) still track every stored edge, DIRECTION-AGNOSTIC: the
+ *     neighbor tracks the moving side whether the edge is `n.attach = S` or
+ *     `S.attach = n` (an inverted anchor is synthesized for the latter), and the
+ *     resized shape's own anchor is refreshed at the end (no snap-back).
+ *   - Re-deriving an existing edge keeps its kind (paste, group/ungroup, scale,
+ *     resize all preserve the flag).
  *  A `box` anchor for rectangular parents pins the child's center to a side/corner
  *  (ax,ay ∈ {0,0.5,1} of the parent box) with a gap (dx,dy); a `radial` anchor for
  *  ellipse parents keeps the child at an angle + gap off the ellipse border. No
  *  rotation (a shape binds to only one other). */
 export type Attach =
-  | { id: string; kind: "box"; ax: number; ay: number; dx: number; dy: number }
-  | { id: string; kind: "radial"; angle: number; gap: number };
+  | { id: string; kind: "box"; ax: number; ay: number; dx: number; dy: number; explicit?: true }
+  | { id: string; kind: "radial"; angle: number; gap: number; explicit?: true };
 
 /** A glue edge parked in a member's `dormant` stash when a group formed (an
  *  internal edge that crossed between the forming group's child units). Keyed by
@@ -1191,7 +1199,7 @@ export function migrateLabels(shapes: Shape[]): Shape[] {
       text: sh.label,
       fontSize,
     };
-    const attach = attachAt(t, stripped);
+    const attach = attachAt(t, stripped, 1, true); // a bound label was deliberate → explicit
     minted.push(attach ? { ...t, attach } : t);
   }
   return [...stripped, ...minted];
@@ -1243,8 +1251,8 @@ export const BIND_DISTANCE = 22;
  *  repositions attached shapes) fight the bind system (which re-clings the endpoint),
  *  drifting a bound arrow's endpoint around its target on every move. So the attach
  *  system excludes connectors as children everywhere: creation ({@link attachAt}),
- *  application ({@link reflowAttachments}), and cluster adjacency ({@link
- *  attachAdjacency}). */
+ *  application ({@link reflowAttachments}), and move propagation ({@link
+ *  moveClusterIds} — explicit followers and overlap riding). */
 const isConnector = (sh: Shape) => sh.type === "line" || sh.type === "arrow";
 
 const shapeCenter = (sh: Shape) => {
@@ -1384,6 +1392,9 @@ export function reflowBindings(shapes: Shape[]): Shape[] {
   return changed ? next : shapes;
 }
 
+/** The OUTSIDE skirt of a ⌘/Ctrl attachment: how far (screen px, × distScale)
+ *  from a border a piece may land and still attach explicitly. Auto glue has no
+ *  outside skirt — only {@link OVERLAP_DEPTH}'s inside one. */
 export const ATTACH_DIST = 16;
 // A child edge counts as "on" a parent side only when its edge is within this
 // LITERAL near-touch distance of the parent's edge — a fixed tolerance, NOT a
@@ -1393,7 +1404,35 @@ export const ATTACH_DIST = 16;
 // above ATTACH_DIST so a shape dragged snug against a border still binds.
 export const EDGE_TOUCH = 24;
 
+/** The INSIDE skirt — how deep (LOGICAL px, never zoom-scaled: who rides a drag
+ *  must not depend on the zoom it starts at) one piece must reach into another,
+ *  on BOTH axes, to count as lying ON it and ride it (the lighter rides the
+ *  heavier — {@link moveClusterIds}). Per axis the depth is capped at half the
+ *  narrower piece's extent on that axis, so a sticker or a thin underline stroke
+ *  smaller than 2×12px still rides when it sits well inside. 12 keeps stacked,
+ *  slightly-misaligned list lines (18px text overlapping by a few px — the cap
+ *  makes that 9px) free of each other. */
+export const OVERLAP_DEPTH = 12;
+
 type Box = { x: number; y: number; width: number; height: number };
+
+/** A shape's ink box for overlap judgments: its bounding box, a pen stroke padded
+ *  by half its stroke width (a straight stroke's bbox has zero thickness). */
+function inkBox(sh: Shape): Box {
+  const b = boundingBox(sh);
+  if (sh.type !== "pen") return b;
+  const p = sh.strokeWidth / 2;
+  return { x: b.x - p, y: b.y - p, width: b.width + 2 * p, height: b.height + 2 * p };
+}
+
+/** Whether two pieces overlap deep enough for the lighter to ride the heavier
+ *  ({@link OVERLAP_DEPTH}, capped per axis). */
+export function overlapsDeep(a: Box, b: Box): boolean {
+  const iw = Math.min(a.x + a.width, b.x + b.width) - Math.max(a.x, b.x);
+  const ih = Math.min(a.y + a.height, b.y + b.height) - Math.max(a.y, b.y);
+  if (iw <= 0 || ih <= 0) return false;
+  return iw >= Math.min(OVERLAP_DEPTH, Math.min(a.width, b.width) / 2) && ih >= Math.min(OVERLAP_DEPTH, Math.min(a.height, b.height) / 2);
+}
 
 /** Which side/corner of the parent the child is pinned to, by EDGE proximity
  *  (works whether the child sits just inside, straddling, or just outside a
@@ -1426,13 +1465,30 @@ export function sideAnchor(c: Box, p: Box, touch = EDGE_TOUCH): { ax: number; ay
   return { ax, ay };
 }
 
-/** Detect whether `child` is edge/corner-touching (or near, within {@link
- *  ATTACH_DIST}) an area shape and should attach to it — a box anchor for a
- *  rectangular parent (pinned to the nearest side/corner, inside or outside), a
- *  radial anchor for an ellipse. Returns undefined when the child is
- *  centered-inside (that's plain containment) or nothing is near. */
-export function attachAt(child: Shape, shapes: Shape[], distScale = 1): Attach | undefined {
+/** Detect what `child` should attach to among `shapes`.
+ *  - `explicit` (the ⌘/Ctrl-held judgment): edge/corner-touching or near (within
+ *    {@link ATTACH_DIST}) an area shape, inside OR outside — a box anchor for a
+ *    rectangular parent (pinned to the nearest side/corner), a radial anchor for
+ *    an ellipse/diamond — else, for a text, the bond to the innermost container
+ *    fully holding it. The result is flagged `explicit`.
+ *  - auto (default): ONLY that text-fully-inside bond. Proximity never glues by
+ *    itself — touching pieces stay independent.
+ *  Undefined when the child is centered-inside a non-text container (plain
+ *  containment, which moves it anyway) or nothing qualifies. */
+export function attachAt(child: Shape, shapes: Shape[], distScale = 1, explicit = false): Attach | undefined {
   if (isConnector(child)) return undefined; // connectors bind, they never attach
+  const at = detectAttach(child, shapes, distScale, explicit);
+  return at && explicit ? { ...at, explicit: true } : at;
+}
+
+/** Re-judge `sh`'s EXISTING edge against its own target (keep-or-drop with fresh
+ *  metrics) — the judgment keeps the edge's kind: an explicit edge re-judges by
+ *  the explicit rule and stays flagged, an auto one by the auto rule. */
+function rejudgeEdge(sh: Shape, target: Shape | undefined, distScale: number): Attach | undefined {
+  return target ? attachAt(sh, [target], distScale, !!sh.attach?.explicit) : undefined;
+}
+
+function detectAttach(child: Shape, shapes: Shape[], distScale: number, explicit: boolean): Attach | undefined {
   const cb = boundingBox(child);
   const cc = { x: cb.x + cb.width / 2, y: cb.y + cb.height / 2 };
   let best: Shape | undefined;
@@ -1440,7 +1496,7 @@ export function attachAt(child: Shape, shapes: Shape[], distScale = 1): Attach |
   let bestGap = ATTACH_DIST * distScale;
   const containsText = (b: Box) =>
     child.type === "text" && cb.x >= b.x && cb.y >= b.y && cb.x + cb.width <= b.x + b.width && cb.y + cb.height <= b.y + b.height;
-  for (const sh of shapes) {
+  for (const sh of explicit ? shapes : []) {
     if (sh.id === child.id || !CONTAINER_TYPES.has(sh.type)) continue;
     const b = boundingBox(sh);
     if (!b.width || !b.height) continue;
@@ -1462,9 +1518,9 @@ export function attachAt(child: Shape, shapes: Shape[], distScale = 1): Attach |
   // TEXT fully inside a container bonds to the innermost one, judged by its
   // PLACEMENT ANCHOR (where the text was set down): an edge the anchor hugs, else
   // the center — so a caption keeps its offset from that seam through parent
-  // resizes ("anchor the bonded edge, else center"). A pinned bond to a NEARBY
-  // (non-containing) shape wins first — a label beside a small box belongs to the
-  // box, not the frame around both. Other types keep centered-inside as plain
+  // resizes ("anchor the bonded edge, else center"). In explicit mode a pinned bond
+  // to a NEARBY (non-containing) shape wins first — a label ⌘-dropped beside a small
+  // box belongs to the box, not the frame around both. Other types keep centered-inside as plain
   // containment (move-only) — attaching them would weld overlays.
   if (!best && child.type === "text") {
     let inner: Shape | undefined;
@@ -1643,12 +1699,13 @@ export function containedIds(shapes: Shape[], containerIds: string[]): string[] 
   return out;
 }
 
-/** Drag-propagation weight ("largest drags smallest"): 0 for stroke-like shapes
- *  (pen/line/arrow — massless followers that never pull), else bounding-box area.
- *  Raw bbox area would misclassify an ENCIRCLING scribble or long diagonal stroke
- *  as "bigger" than the shape it annotates and strand it when that shape is grabbed;
- *  making strokes massless keeps them as pure followers (0 < any area weight;
- *  a stroke seed pulls nothing). Text keeps its bbox weight. */
+/** Overlap-riding weight (the heavier of two overlapping pieces carries the
+ *  lighter — {@link moveClusterIds}; explicit ⌘ follows ignore weight): 0 for
+ *  stroke-like shapes (pen/line/arrow — massless riders that never carry), else
+ *  bounding-box area. Raw bbox area would misclassify an ENCIRCLING scribble or
+ *  long diagonal stroke as "bigger" than the shape it annotates and strand it when
+ *  that shape is grabbed; making strokes massless keeps them as pure riders (0 <
+ *  any area weight; a stroke seed carries nothing). Text keeps its bbox weight. */
 export function clusterWeight(sh: Shape): number {
   if (sh.type === "pen" || sh.type === "line" || sh.type === "arrow") return 0;
   const b = boundingBox(sh);
@@ -1923,36 +1980,38 @@ export function strokeForFont(px: number): number {
   return best;
 }
 
-/** Undirected attach adjacency at ROOT-UNIT grain: nodes are root unit keys; any
- *  stored `attach` edge (child→parent) touching any member connects the two UNITS
- *  in both directions — so group↔group glue works by construction. Intra-unit
- *  edges don't self-link. Edges to a missing target are ignored. Arrow/line
- *  `bind` edges are NOT included (they re-cling via {@link reflowBindings}, they
- *  don't drag). */
-function attachAdjacency(shapes: Shape[]): Map<string, Set<string>> {
+/** DIRECTED explicit-attach index at ROOT-UNIT grain: `followers` maps a target
+ *  unit to the units that ⌘-follow it (a member holds an `explicit` edge into
+ *  it); `targets` is the reverse. Group↔group attachment works by construction.
+ *  Auto edges (text-inside bonds, legacy glue) are NOT included — they never
+ *  drag; intra-unit edges don't self-link; edges to a missing target are ignored.
+ *  Arrow/line `bind` edges aren't attach edges (they re-cling via {@link
+ *  reflowBindings}, they don't drag). */
+function explicitIndex(shapes: Shape[]): { followers: Map<string, Set<string>>; targets: Map<string, Set<string>> } {
   const byId = new Map(shapes.map((s) => [s.id, s]));
-  const adj = new Map<string, Set<string>>();
-  const link = (a: string, b: string) => {
-    let set = adj.get(a);
-    if (!set) adj.set(a, (set = new Set()));
+  const followers = new Map<string, Set<string>>();
+  const targets = new Map<string, Set<string>>();
+  const link = (m: Map<string, Set<string>>, a: string, b: string) => {
+    let set = m.get(a);
+    if (!set) m.set(a, (set = new Set()));
     set.add(b);
   };
   for (const sh of shapes) {
-    if (!sh.attach || isConnector(sh)) continue;
+    if (!sh.attach?.explicit || isConnector(sh)) continue;
     const target = byId.get(sh.attach.id);
     if (!target) continue;
-    const a = rootUnitKeyOf(sh);
-    const b = rootUnitKeyOf(target);
-    if (a === b) continue;
-    link(a, b);
-    link(b, a);
+    const f = rootUnitKeyOf(sh);
+    const t = rootUnitKeyOf(target);
+    if (f === t) continue;
+    link(followers, t, f);
+    link(targets, f, t);
   }
-  return adj;
+  return { followers, targets };
 }
 
 const CLUSTER_EPS = 1e-6;
 
-/** Drag-propagation weight of a root UNIT: a lone shape keeps {@link
+/** Overlap-riding weight of a root UNIT: a lone shape keeps {@link
  *  clusterWeight} (strokes massless); a multi-member unit weighs its union-AABB
  *  area — a group is an object even when every member is a stroke, and member
  *  overlap isn't double-counted (docs/groups-design.md). */
@@ -1969,59 +2028,72 @@ function unitWeight(byId: Map<string, Shape>, memberIds: string[]): number {
 }
 
 /**
- * The full set of shape ids a MOVE of `seedIds` drags along ("largest drags
- * smallest"), at ROOT-UNIT grain:
- *  - seeds expand to their full units, which always move (grabbing = precedence —
- *    selection overrides size);
- *  - from each seed unit, BFS over the UNDIRECTED unit-grained attach graph,
- *    crossing into a neighbor unit iff its {@link unitWeight} < the seed unit's
- *    weight - eps — a heavier OR EQUAL unit blocks its whole subtree. Equal
- *    weight staying put is load-bearing: if equals followed, a same-size glued
- *    pair welded forever (dragging either moved both — they could never be
- *    pulled apart). Move a same-size pair together by multi-selecting it.
- *  - admission is atomic per unit (a unit is dragged whole or not at all);
- *  - plus everything geometrically contained in any dragged container (whole
- *    units, via {@link containedIds}).
- * BFS is per-seed with its own threshold + its own visited set (a unit rejected
- * for a small seed must still be reachable from a bigger seed; the visited set
- * also guarantees termination on legacy cyclic `attach` data). Pure; O(shapes²)
- * worst case, but shape counts are tiny. */
+ * The full set of shape ids a MOVE of `seedIds` drags along, at ROOT-UNIT grain.
+ * Seeds expand to their full units, which always move (grabbing = precedence —
+ * selection overrides size). Then one BFS admits, from every admitted unit U:
+ *  a. EXPLICIT followers — units ⌘-attached to U, whatever their weight
+ *     (directed: a follower never pulls its target);
+ *  b. OVERLAP riders — units with a non-connector member lying ON a member of U
+ *     ({@link overlapsDeep}) whose {@link unitWeight} < U's weight - eps: the
+ *     heavier carries the lighter, pairwise. A heavier OR EQUAL unit stays put —
+ *     load-bearing: if equals rode, two same-size overlapping pieces would weld
+ *     (dragging either moved both). Move such a pair by multi-selecting it;
+ *  c. CONTAINED units — fully inside a container member of U ({@link containedIds}),
+ *     ungated.
+ * The units the SEEDS explicitly follow are never admitted by (b) or (c), from
+ * anywhere in the BFS: a follower dragged on its own leaves its target behind
+ * even when it overlaps or encloses it (else the pair would weld through
+ * geometry). Auto stored edges never drag. Admission is atomic per unit; each
+ * unit is visited once (terminates on cyclic `attach` data). Pure; O(units²)
+ * worst case at drag start, but shape counts are small.
+ */
 export function moveClusterIds(shapes: Shape[], seedIds: string[]): string[] {
   const byId = new Map(shapes.map((s) => [s.id, s]));
   const units = unitPartition(shapes);
-  const adj = attachAdjacency(shapes);
+  const { followers, targets } = explicitIndex(shapes);
   const weights = new Map<string, number>();
   const weightOf = (key: string) => {
     let w = weights.get(key);
     if (w === undefined) weights.set(key, (w = unitWeight(byId, units.get(key) ?? [])));
     return w;
   };
-  const seedKeys = new Set<string>();
-  for (const seedId of seedIds) {
-    const seed = byId.get(seedId);
-    if (seed) seedKeys.add(rootUnitKeyOf(seed));
+  // Ink boxes of each unit's overlap-capable (non-connector) members.
+  const inkOf = new Map<string, Box[]>();
+  for (const [key, memberIds] of units) {
+    inkOf.set(key, memberIds.map((id) => byId.get(id)!).filter((sh) => !isConnector(sh)).map(inkBox));
   }
   const cluster = new Set<string>(); // unit keys
-  for (const seedKey of seedKeys) {
-    cluster.add(seedKey);
-    const threshold = weightOf(seedKey) - CLUSTER_EPS;
-    const visited = new Set<string>([seedKey]);
-    const queue = [seedKey];
-    while (queue.length) {
-      const cur = queue.shift()!;
-      for (const nb of adj.get(cur) ?? []) {
-        if (visited.has(nb)) continue;
-        visited.add(nb); // mark even if blocked → a heavier unit blocks its subtree
-        if (weightOf(nb) < threshold) {
-          cluster.add(nb);
-          queue.push(nb);
-        }
+  const queue: string[] = [];
+  const admit = (key: string) => {
+    if (cluster.has(key)) return;
+    cluster.add(key);
+    queue.push(key);
+  };
+  for (const seedId of seedIds) {
+    const seed = byId.get(seedId);
+    if (seed) admit(rootUnitKeyOf(seed));
+  }
+  const seedTargets = new Set<string>();
+  for (const key of cluster) for (const t of targets.get(key) ?? []) if (!cluster.has(t)) seedTargets.add(t);
+  while (queue.length) {
+    const cur = queue.shift()!;
+    for (const f of followers.get(cur) ?? []) admit(f);
+    const curInk = inkOf.get(cur) ?? [];
+    const curW = weightOf(cur);
+    if (curInk.length) {
+      for (const [key, ink] of inkOf) {
+        if (cluster.has(key) || seedTargets.has(key) || !ink.length) continue;
+        if (weightOf(key) >= curW - CLUSTER_EPS) continue;
+        if (ink.some((v) => curInk.some((u) => overlapsDeep(u, v)))) admit(key);
       }
+    }
+    for (const id of containedIds(shapes, units.get(cur) ?? [])) {
+      const key = rootUnitKeyOf(byId.get(id)!);
+      if (!seedTargets.has(key)) admit(key);
     }
   }
   const ids = new Set<string>();
   for (const key of cluster) for (const id of units.get(key) ?? []) ids.add(id);
-  for (const id of containedIds(shapes, [...ids])) ids.add(id);
   return [...ids];
 }
 
@@ -2058,7 +2130,9 @@ function resizeGhost(
     if (N && N.attach === undefined) {
       const Nbase = snap.find((sh) => sh.id === N.id);
       const Sbase = snap.find((sh) => sh.id === S.id);
-      const inv = Nbase && Sbase ? attachAt(Nbase, [Sbase], distScale) : undefined;
+      // Per-op inverse (never persisted): judged by the full explicit geometry so
+      // resize-follow stays direction-agnostic for every stored edge.
+      const inv = Nbase && Sbase ? attachAt(Nbase, [Sbase], distScale, true) : undefined;
       if (inv) {
         synthesized.set(N.id, N.attach); // original (undefined) → restore after reflow
         ghost = ghost.map((sh) => (sh.id === N.id ? ({ ...sh, attach: inv } as Shape) : sh));
@@ -2092,7 +2166,7 @@ function refreshOwnAnchor(shapes: Shape[], id: string, distScale = 1): Shape[] {
   return mapShapes(shapes, new Set([id]), (sh) => {
     if (!sh.attach) return sh;
     const target = shapes.find((o) => o.id === sh.attach!.id);
-    const at = target ? attachAt(sh, [target], distScale) : undefined;
+    const at = rejudgeEdge(sh, target, distScale);
     if (at) return { ...sh, attach: at };
     const { attach: _drop, ...rest } = sh;
     return rest as Shape;
@@ -2238,7 +2312,7 @@ function settleTransformedUnit(shapes: Shape[], memberIds: Set<string>, distScal
   let next = shapes.map((sh) => {
     if (!memberIds.has(sh.id) || !sh.attach || memberIds.has(sh.attach.id)) return sh;
     const target = shapes.find((o) => o.id === sh.attach!.id);
-    const at = target ? attachAt(sh, [target], distScale) : undefined;
+    const at = rejudgeEdge(sh, target, distScale);
     if (at) return { ...sh, attach: at };
     const { attach: _drop, ...rest } = sh;
     return rest as Shape;
@@ -2247,7 +2321,7 @@ function settleTransformedUnit(shapes: Shape[], memberIds: Set<string>, distScal
   return next.map((sh) => {
     if (memberIds.has(sh.id) || !sh.attach || !memberIds.has(sh.attach.id) || isConnector(sh)) return sh;
     const target = next.find((o) => o.id === sh.attach!.id);
-    const at = target ? attachAt(sh, [target], distScale) : undefined;
+    const at = rejudgeEdge(sh, target, distScale);
     if (at) return { ...sh, attach: at };
     const { attach: _drop, ...rest } = sh;
     return rest as Shape;
@@ -2394,7 +2468,10 @@ export type DrawAction =
   // `minSize` (logical px, default 2) is the degenerate-draft threshold — the view
   // passes a zoom-scaled value so a click-no-drag is judged in SCREEN pixels.
   // `distScale` scales the bind/attach glue distances the same way.
-  | { type: "endDraw"; minSize?: number; distScale?: number }
+  // `explicitAttach` = ⌘/Ctrl was held as the draw finished: a box/pen drawn
+  // against a border (inside or outside) attaches explicitly; without it, it
+  // never attaches (overlap still rides, geometrically).
+  | { type: "endDraw"; minSize?: number; distScale?: number; explicitAttach?: boolean }
   // Abort the in-progress draft outright (e.g. a second finger landed → the
   // gesture becomes a pinch): restore the pre-draw shapes, no history entry.
   | { type: "cancelDraw" }
@@ -2411,8 +2488,12 @@ export type DrawAction =
   // at zoom-out must survive a resize judged at the same zoom).
   | { type: "commitResize"; id: string; patch: Partial<Shape>; distScale?: number }
   | { type: "translateShapes"; ids: string[]; dx: number; dy: number }
-  // Re-detect shape-to-shape attachments for the given (just-moved) shapes.
-  | { type: "reattach"; ids: string[]; distScale?: number }
+  // Re-judge attachments after a move of `ids` (the whole moved cluster).
+  // `seedIds` = what the user dragged (default: `ids`); `explicitAttach` = ⌘/Ctrl
+  // held at the drop — only the seeds then attach explicitly to a border they
+  // touch. Without it, a seed's explicit edge survives only while it still
+  // reaches the same target (sticky); otherwise only text-inside bonds form.
+  | { type: "reattach"; ids: string[]; seedIds?: string[]; explicitAttach?: boolean; distScale?: number }
   // LIVE resize preview: reflow attached/bound children as if `parentId` had
   // `box`, WITHOUT changing the parent itself (its node is mid-Transformer).
   | { type: "reflowChildrenTo"; parentId: string; box: { x: number; y: number; width: number; height: number }; distScale?: number }
@@ -2422,11 +2503,13 @@ export type DrawAction =
   // to be a board edit — e.g. a selection dropped onto the library panel.
   | { type: "cancelGesture" }
   // Discrete, self-contained commits (own their history push). `detectAttach`
-  // (default false) auto-attaches each added shape (without one) to a pre-existing
-  // shape it's placed edge-to-edge with — enabled for a single piece of NEW
-  // external content (a placed text/image), OFF for paste + multi-file cascades
-  // (their fixed offsets sit within ATTACH_DIST and would weld every copy).
-  | { type: "addShapes"; shapes: Shape[]; detectAttach?: boolean; distScale?: number }
+  // (default false) attaches each added shape (without one) to a pre-existing
+  // shape — enabled for a single piece of NEW external content (a placed
+  // text/image), OFF for paste + multi-file cascades (their fixed offsets sit
+  // within ATTACH_DIST and would weld every copy). By default only a text placed
+  // fully inside a container bonds; `explicitAttach` (⌘/Ctrl held at placement)
+  // also attaches to a border it touches, inside or outside.
+  | { type: "addShapes"; shapes: Shape[]; detectAttach?: boolean; explicitAttach?: boolean; distScale?: number }
   // Apply an image crop (new display box + source crop region), reversible.
   | { type: "cropImage"; id: string; box: { x: number; y: number; width: number; height: number }; crop?: { x: number; y: number; width: number; height: number }; distScale?: number }
   | { type: "setText"; id: string; text: string; width?: number; distScale?: number }
@@ -3152,7 +3235,7 @@ export function drawReducer(s: DrawState, a: DrawAction): DrawState {
         const out: Shape = { ...sh, groupPath: [a.gid, ...(sh.groupPath ?? [])], sizeStep: undefined };
         stampLayer(out, groupLayer);
         // Sever OUTWARD edges (attach + connector binds to non-members) — undo
-        // restores exactly; a still-touching neighbor re-glues on the next drag.
+        // restores exactly; a neighbor re-attaches by a ⌘/Ctrl-held drop.
         // Internal edges CROSSING between the forming group's child units park in
         // the level-keyed dormant stash; same-child-unit edges stay live (inert
         // under rigidity, live again after ungroup). Inbound edges are untouched.
@@ -3292,10 +3375,11 @@ export function drawReducer(s: DrawState, a: DrawAction): DrawState {
       let normalized = shapes;
       if (draft && (draft.type === "rect" || draft.type === "ellipse" || draft.type === "diamond")) {
         normalized = mapShapes(shapes, new Set([draft.id]), (sh) => normalizeBox(sh as BoxShape));
-        // A shape drawn edge-to-edge with another attaches to it (like an arrow
-        // binds) — so drawing a box on/against a shape links them.
+        // A box drawn against a border with ⌘/Ctrl held as the draw finishes
+        // attaches to it explicitly; without the modifier it stays independent
+        // (auto glue never binds a non-text — overlap rides geometrically).
         const drawn = normalized.find((sh) => sh.id === draft.id)!;
-        const attach = attachAt(drawn, normalized, distScale);
+        const attach = a.explicitAttach ? attachAt(drawn, normalized, distScale, true) : undefined;
         if (attach) normalized = mapShapes(normalized, new Set([draft.id]), (sh) => ({ ...sh, attach } as Shape));
       } else if (draft && (draft.type === "line" || draft.type === "arrow")) {
         // Bind each endpoint drawn near an area shape, capturing its polar offset
@@ -3305,10 +3389,10 @@ export function drawReducer(s: DrawState, a: DrawAction): DrawState {
         const bindEnd = bindAt({ x: x2, y: y2 }, { x: x1, y: y1 }, shapes, draft.id, BIND_DISTANCE * distScale);
         normalized = mapShapes(shapes, new Set([draft.id]), (sh) => ({ ...sh, bindStart, bindEnd } as Shape));
       } else if (draft && draft.type === "pen") {
-        // A scribble drawn edge-to-edge with a shape attaches to it (like a box) —
-        // so annotating a shape with a stroke glues them (it's massless: it follows
-        // but never pulls). (attachAt skips the draft itself.)
-        const attach = attachAt(draft, shapes, distScale);
+        // A scribble drawn against a shape's border with ⌘/Ctrl held attaches to it
+        // explicitly (like a box). Without it, a stroke drawn ON a shape still rides
+        // it by overlap (strokes are massless). (attachAt skips the draft itself.)
+        const attach = a.explicitAttach ? attachAt(draft, shapes, distScale, true) : undefined;
         if (attach) normalized = mapShapes(shapes, new Set([draft.id]), (sh) => ({ ...sh, attach } as Shape));
         // Doodle merge: a pencil whose START landed on an existing pen stroke joins
         // that stroke's unit — an automatic, non-ungroupable cluster (isDoodleGid).
@@ -3392,9 +3476,10 @@ export function drawReducer(s: DrawState, a: DrawAction): DrawState {
       // never translated individually (never partial-translate, never drop).
       const ids = new Set(expandIdsToUnits(s.shapes, a.ids));
       // NEW LAW (§2.2): an attached shape follows a move ONLY by being in `ids`
-      // (the view passes the full size-gated cluster via moveClusterIds). A shape
-      // OUTSIDE `ids` whose `attach` points INTO the moved set was deliberately
-      // excluded (too heavy) — FREEZE it so the reflow doesn't drag it toward the
+      // (the view passes the full cluster via moveClusterIds — explicit followers,
+      // overlap riders, contents). A shape OUTSIDE `ids` whose `attach` points INTO
+      // the moved set was deliberately excluded (an auto edge never drags) —
+      // FREEZE it so the reflow doesn't drag it toward the
       // moved parent, at UNIT grain: exclusion is atomic per unit, so the whole
       // excluded unit freezes (a rigid unit can't have one frozen member).
       // (Transitive freeze is unnecessary: a frozen unit doesn't move, so its own
@@ -3510,7 +3595,7 @@ export function drawReducer(s: DrawState, a: DrawAction): DrawState {
       next = next.map((sh) => {
         if (!memberIds.has(sh.id) || !sh.attach || !memberIds.has(sh.attach.id)) return sh;
         const target = next.find((o) => o.id === sh.attach!.id);
-        const at = target ? attachAt(sh, [target], distScale) : undefined;
+        const at = rejudgeEdge(sh, target, distScale);
         return at ? { ...sh, attach: at } : sh; // keep verbatim when underivable
       });
       return { ...s, shapes: settleTransformedUnit(next, memberIds, distScale) };
@@ -3523,9 +3608,19 @@ export function drawReducer(s: DrawState, a: DrawAction): DrawState {
       // UNIT survives (nearest contact), stamped on the touching non-connector
       // member whose slot isn't held by a kept intra-moved edge. Grouped members
       // are never stamped as lone followers — the edge is owned by the unit.
+      // Per member: with ⌘/Ctrl held, a SEED (what the user dragged — never a
+      // rider) judges explicitly against every border it touches. Otherwise an
+      // explicit edge whose target is still within reach is kept, re-stamped
+      // (sticky); anything else falls to the auto judgment (text-inside bond only).
       const moved = new Set(expandIdsToUnits(s.shapes, a.ids));
+      const seeds = new Set(expandIdsToUnits(s.shapes, a.seedIds ?? a.ids));
       const distScale = a.distScale ?? 1;
       const byId = new Map(s.shapes.map((sh) => [sh.id, sh]));
+      const judge = (sh: Shape, pool: Shape[], explicit: boolean): Attach | undefined => {
+        if (explicit) return attachAt(sh, pool, distScale, true);
+        const own = sh.attach?.explicit ? pool.find((o) => o.id === sh.attach!.id) : undefined;
+        return (own && attachAt(sh, [own], distScale, true)) || attachAt(sh, pool, distScale);
+      };
       const movedUnits = new Map<string, string[]>();
       for (const id of moved) {
         const sh = byId.get(id);
@@ -3545,7 +3640,8 @@ export function drawReducer(s: DrawState, a: DrawAction): DrawState {
           if (sh.attach && moved.has(sh.attach.id)) continue; // slot held by a kept intra-moved edge
           rejudged.add(id);
           // A moved unit shouldn't attach to itself; avoid a 2-cycle back onto sh.
-          const at = attachAt(sh, s.shapes.filter((o) => !moved.has(o.id) && o.attach?.id !== sh.id), distScale);
+          const pool = s.shapes.filter((o) => !moved.has(o.id) && o.attach?.id !== sh.id);
+          const at = judge(sh, pool, !!a.explicitAttach && seeds.has(id));
           if (!at) continue;
           const tb = boundingBox(byId.get(at.id)!);
           const sb = boundingBox(sh);
@@ -3562,17 +3658,14 @@ export function drawReducer(s: DrawState, a: DrawAction): DrawState {
         if (at) return { ...sh, attach: at };
         return sh.attach ? { ...sh, attach: undefined } : sh;
       });
-      // Stayers whose parent departed (their edge crossed the boundary the OTHER
-      // way — they were too heavy to be dragged): re-evaluate from their unchanged
-      // spot; keep a new adjacency if one exists, else drop the now-stale edge.
-      // Candidates exclude the stayer's own unit (an internal edge would be inert).
+      // Stayers whose parent departed (left behind by the move — an auto edge
+      // never drags): re-evaluate from their unchanged spot by the same no-⌘
+      // judgment (an explicit edge still in reach is kept; else a text-inside
+      // bond; else detached). Candidates exclude the stayer's own unit (an
+      // internal edge would be inert).
       const staleIds = new Set(next.filter((sh) => !moved.has(sh.id) && sh.attach && moved.has(sh.attach.id)).map((sh) => sh.id));
       next = mapShapes(next, staleIds, (sh) => {
-        const at = attachAt(
-          sh,
-          next.filter((o) => o.id !== sh.id && o.attach?.id !== sh.id && rootUnitKeyOf(o) !== rootUnitKeyOf(sh)),
-          distScale
-        );
+        const at = judge(sh, next.filter((o) => o.id !== sh.id && o.attach?.id !== sh.id && rootUnitKeyOf(o) !== rootUnitKeyOf(sh)), false);
         return { ...sh, attach: at }; // at may be undefined → detached
       });
       return { ...s, shapes: reflowAll(next, new Set()) };
@@ -3604,7 +3697,7 @@ export function drawReducer(s: DrawState, a: DrawAction): DrawState {
       const added = a.detectAttach
         ? a.shapes.map((sh) => {
             if (sh.attach) return sh;
-            const at = attachAt(sh, s.shapes.filter((o) => o.attach?.id !== sh.id), a.distScale ?? 1);
+            const at = attachAt(sh, s.shapes.filter((o) => o.attach?.id !== sh.id), a.distScale ?? 1, !!a.explicitAttach);
             return at ? ({ ...sh, attach: at } as Shape) : sh;
           })
         : a.shapes;

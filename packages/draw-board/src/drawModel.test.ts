@@ -12,6 +12,7 @@ import {
   nearestBindableId,
   nearestEdgeBindableId,
   attachAt,
+  OVERLAP_DEPTH,
   penSeedAt,
   distToSeg,
   PEN_MERGE_DIST,
@@ -846,13 +847,13 @@ describe("bindings (arrow/line cling to shapes) + containment", () => {
 describe("shape-to-shape attachment", () => {
   const attachOf = (sh: Shape) => (sh as Shape & { attach?: { kind: string; ax?: number; ay?: number; dx?: number } }).attach;
 
-  it("attachAt binds an edge-touching rect (box anchor on the near side), not a centered-inside one", () => {
+  it("attachAt (explicit) binds an edge-touching rect (box anchor on the near side), not a centered-inside one; auto never binds by proximity", () => {
     const parent = box("p", { x: 0, y: 0, width: 100, height: 100 });
     const rightChild = box("c", { x: 100, y: 40, width: 20, height: 20 }); // touching the right edge, v-centered
-    const a = attachAt(rightChild, [parent])!;
-    expect(a).toMatchObject({ id: "p", kind: "box", ax: 1, ay: 0.5, dx: 10, dy: 0 });
+    expect(attachAt(rightChild, [parent], 1, true)).toEqual({ id: "p", kind: "box", ax: 1, ay: 0.5, dx: 10, dy: 0, explicit: true });
+    expect(attachAt(rightChild, [parent])).toBeUndefined(); // touching alone never glues
     const insideChild = box("c2", { x: 40, y: 40, width: 20, height: 20 }); // centered inside → resting, not attached
-    expect(attachAt(insideChild, [parent])).toBeUndefined();
+    expect(attachAt(insideChild, [parent], 1, true)).toBeUndefined();
   });
 
   it("attachAt detects a child sitting just INSIDE a parent's edge (edge proximity, not center band)", () => {
@@ -860,10 +861,10 @@ describe("shape-to-shape attachment", () => {
     // right edge at 180, near the parent's right (200); center 165 is only rx=0.83 — a
     // wider child near the edge that the old center-band (>0.8 of *center*) would miss.
     const insideRight = box("c", { x: 150, y: 42, width: 30, height: 16 });
-    expect(attachAt(insideRight, [parent])).toMatchObject({ id: "p", kind: "box", ax: 1 });
+    expect(attachAt(insideRight, [parent], 1, true)).toMatchObject({ id: "p", kind: "box", ax: 1 });
     // genuinely centered inside → no attach (plain containment)
     const centered = box("c2", { x: 90, y: 42, width: 20, height: 16 });
-    expect(attachAt(centered, [parent])).toBeUndefined();
+    expect(attachAt(centered, [parent], 1, true)).toBeUndefined();
   });
 
   it("a shape resting DEEP inside a large parent is not attached (mere containment, no bind/highlight)", () => {
@@ -871,10 +872,10 @@ describe("shape-to-shape attachment", () => {
     // 100px in from the left/top edges — well clear of any border. The old
     // parent-proportional band (25% = 150px) wrongly pinned this to the left edge.
     const resting = box("c", { x: 100, y: 100, width: 40, height: 40 });
-    expect(attachAt(resting, [parent])).toBeUndefined();
+    expect(attachAt(resting, [parent], 1, true)).toBeUndefined();
     // still binds when actually dragged snug against a border (within near-touch)
     const snug = box("c2", { x: 10, y: 180, width: 40, height: 40 }); // left edge 10px from parent left
-    expect(attachAt(snug, [parent])).toMatchObject({ id: "p", kind: "box", ax: 0 });
+    expect(attachAt(snug, [parent], 1, true)).toMatchObject({ id: "p", kind: "box", ax: 0 });
   });
 
   it("nearestEdgeBindableId glows near a border but NOT the deep interior (box-tool hover)", () => {
@@ -899,17 +900,16 @@ describe("shape-to-shape attachment", () => {
   it("attachAt uses a radial anchor for an ellipse parent", () => {
     const ell = { id: "e", type: "ellipse", stroke: "#fff", strokeWidth: 3, x: 0, y: 0, width: 100, height: 100 } as Shape;
     const child = box("c", { x: 100, y: 40, width: 20, height: 20 }); // right of the ellipse
-    const a = attachAt(child, [ell]) as { kind: string; angle: number };
+    const a = attachAt(child, [ell], 1, true) as { kind: string; angle: number };
     expect(a.kind).toBe("radial");
     expect(a.angle).toBeCloseTo(0); // to the right of center
   });
 
-  it("a right-attached child follows the parent on MOVE — via the size-gated cluster (new contract)", () => {
+  it("a ⌘-dropped right-attached child follows the parent on MOVE — via the cluster", () => {
     // NEW LAW (§2.2): followers ride by INCLUSION in the translated ids (the view
-    // passes moveClusterIds), not by attachment reflow. The parent (10000) is
-    // heavier than the child (400) → the child is in the cluster and moves.
+    // passes moveClusterIds), not by attachment reflow.
     let s = seeded([box("p", { x: 0, y: 0, width: 100, height: 100 }), box("c", { x: 100, y: 40, width: 20, height: 20 })]);
-    s = drawReducer(s, { type: "reattach", ids: ["c"] }); // attach c to p's right side
+    s = drawReducer(s, { type: "reattach", ids: ["c"], explicitAttach: true }); // ⌘-attach c to p's right side
     expect(attachOf(s.shapes.find((x) => x.id === "c")!)).toMatchObject({ id: "p", ax: 1 });
     s = drawReducer(s, { type: "beginGesture" });
     const ids = moveClusterIds(s.shapes, ["p"]);
@@ -921,7 +921,7 @@ describe("shape-to-shape attachment", () => {
 
   it("reflowAttachments makes a right-attached child follow the parent's RIGHT RESIZE", () => {
     let s = seeded([box("p", { x: 0, y: 0, width: 100, height: 100 }), box("c", { x: 100, y: 40, width: 20, height: 20 })]);
-    s = drawReducer(s, { type: "reattach", ids: ["c"] });
+    s = drawReducer(s, { type: "reattach", ids: ["c"], explicitAttach: true });
     s = drawReducer(s, { type: "beginGesture" });
     s = drawReducer(s, { type: "patchShape", id: "p", patch: { width: 200 } }); // grow the right edge
     s = drawReducer(s, { type: "endGesture" });
@@ -943,14 +943,17 @@ describe("shape-to-shape attachment", () => {
     expect(s.shapes.find((x) => x.id === "c")).toMatchObject({ x: 42, y: 42 });
   });
 
-  it("a box drawn edge-to-edge with a shape attaches to it (attach-on-draw)", () => {
-    let s = seeded([box("p", { x: 0, y: 0, width: 100, height: 100 })]);
-    s = drawReducer(s, { type: "setTool", tool: "rect" });
-    s = drawReducer(s, { type: "beginDraw", shape: { id: "d", type: "rect", stroke: "#fff", strokeWidth: 3, x: 100, y: 40, width: 0, height: 0 } });
-    s = drawReducer(s, { type: "updateDraw", point: { x: 122, y: 62 } }); // right edge of parent
-    s = drawReducer(s, { type: "endDraw" });
-    const drawn = s.shapes.find((x) => x.id === "d") as Shape & { attach?: { id: string; ax: number } };
-    expect(drawn.attach).toMatchObject({ id: "p", ax: 1 });
+  it("a box drawn edge-to-edge with a shape attaches to it only with ⌘ held as the draw finishes", () => {
+    const draw = (explicitAttach?: boolean) => {
+      let s = seeded([box("p", { x: 0, y: 0, width: 100, height: 100 })]);
+      s = drawReducer(s, { type: "setTool", tool: "rect" });
+      s = drawReducer(s, { type: "beginDraw", shape: { id: "d", type: "rect", stroke: "#fff", strokeWidth: 3, x: 100, y: 40, width: 0, height: 0 } });
+      s = drawReducer(s, { type: "updateDraw", point: { x: 122, y: 62 } }); // right edge of parent
+      s = drawReducer(s, { type: "endDraw", explicitAttach });
+      return (s.shapes.find((x) => x.id === "d") as Shape & { attach?: Attach }).attach;
+    };
+    expect(draw()).toBeUndefined();
+    expect(draw(true)).toMatchObject({ id: "p", ax: 1, explicit: true });
   });
 
   it("reflowAttachments drops an attachment whose parent is gone", () => {
@@ -1091,42 +1094,41 @@ describe("helpers", () => {
   });
 });
 
-// ── Size-based drag propagation: "largest drags smallest" (moveClusterIds) ──────
-const att = (id: string): Attach => ({ id, kind: "box", ax: 1, ay: 0.5, dx: 0, dy: 0 });
+// ── Move propagation (moveClusterIds): ⌘-followers, overlap riders, contents ──────
+// An EXPLICIT (⌘) edge, the only stored kind that drags; `auto` = legacy/unflagged.
+const att = (id: string): Attach => ({ id, kind: "box", ax: 1, ay: 0.5, dx: 0, dy: 0, explicit: true });
+const auto = (id: string): Attach => ({ id, kind: "box", ax: 1, ay: 0.5, dx: 0, dy: 0 });
 const clusterOf = (shapes: Shape[], seeds: string[]) => new Set(moveClusterIds(shapes, seeds));
-// square box of a given side, placed on the y=0 row (far apart → no containment)
+// square box of a given side, placed on the y=0 row (far apart → no overlap/containment)
 const sq = (id: string, x: number, side: number, over: Partial<BoxShape> = {}): BoxShape =>
   box(id, { x, y: 0, width: side, height: side, ...over });
 
-describe("moveClusterIds — largest drags smallest", () => {
-  it("1. mixed-direction chain L–M–S: the grabbed seed's size gates propagation", () => {
-    const L = sq("L", 0, 200); // area 40000
-    const M = sq("M", 300, 100, { attach: att("L") }); // 10000, M.attach=L
-    const S = sq("S", 500, 40, { attach: att("M") }); // 1600, S.attach=M
-    const shapes = [L, M, S];
-    expect(clusterOf(shapes, ["L"])).toEqual(new Set(["L", "M", "S"])); // big drags all
-    expect(clusterOf(shapes, ["M"])).toEqual(new Set(["M", "S"])); // medium drags smaller
-    expect(clusterOf(shapes, ["S"])).toEqual(new Set(["S"])); // small drags itself
+describe("moveClusterIds — ⌘-followers follow, overlap rides, contents ride", () => {
+  it("1. ⌘-follow is DIRECTED and size-blind: dragging a target brings its followers (chain), a follower never pulls", () => {
+    const L = sq("L", 0, 200);
+    const M = sq("M", 300, 100, { attach: att("L") }); // M follows L
+    const S = sq("S", 500, 40, { attach: att("M") }); // S follows M
+    expect(clusterOf([L, M, S], ["L"])).toEqual(new Set(["L", "M", "S"]));
+    expect(clusterOf([L, M, S], ["M"])).toEqual(new Set(["M", "S"]));
+    expect(clusterOf([L, M, S], ["S"])).toEqual(new Set(["S"]));
+    // A BIG follower of a small target still follows it; grabbing the big one leaves the target.
+    const t = sq("t", 0, 20);
+    const B = sq("B", 100, 300, { attach: att("t") });
+    expect(clusterOf([t, B], ["t"])).toEqual(new Set(["t", "B"]));
+    expect(clusterOf([t, B], ["B"])).toEqual(new Set(["B"]));
   });
 
-  it("2. a heavier middle node blocks its subtree", () => {
-    const M = sq("M", 0, 100); // seed 10000
-    const L = sq("L", 1000, 200, { attach: att("M") }); // 40000, edge M–L
-    const S = sq("S", 500, 40, { attach: att("L") }); // 1600, edge L–S
-    expect(clusterOf([M, L, S], ["M"])).toEqual(new Set(["M"])); // L too heavy → S unreachable
+  it("2. AUTO (legacy, unflagged) stored edges never drag, and drop on their holder's next drop", () => {
+    const L = sq("L", 0, 200);
+    const S = sq("S", 200, 40, { attach: auto("L") }); // touching L's right edge
+    expect(clusterOf([L, S], ["L"])).toEqual(new Set(["L"]));
+    let s = drawReducer(seeded([L, S]), { type: "beginGesture" });
+    s = drawReducer(s, { type: "translateShapes", ids: ["S"], dx: 2, dy: 0 }); // still touching
+    s = drawReducer(s, { type: "reattach", ids: ["S"] });
+    expect(s.shapes.find((x) => x.id === "S")!.attach).toBeUndefined();
   });
 
-  it("3. equal-weight neighbors DON'T follow — a same-size glued pair must be separable by grabbing either", () => {
-    // (Semantics changed from "equal comes along": that welded same-size pairs
-    // permanently — dragging either moved both, so they could never be pulled
-    // apart. Equals stay independent; multi-select moves them together.)
-    const A = sq("A", 0, 100);
-    const B = sq("B", 300, 100, { attach: att("A") }); // equal 10000
-    expect(clusterOf([A, B], ["A"])).toEqual(new Set(["A"]));
-    expect(clusterOf([A, B], ["B"])).toEqual(new Set(["B"]));
-  });
-
-  it("3b. two IDENTICAL stacked shapes are separable (equal box ≠ contained)", () => {
+  it("3. two IDENTICAL stacked shapes are separable (equal box ≠ contained, equal weight never rides)", () => {
     const A = box("A", { x: 50, y: 50, width: 120, height: 90 });
     const B = box("B", { x: 50, y: 50, width: 120, height: 90 }); // exact overlay
     expect(containedIds([A, B], ["A"])).toEqual([]); // proper containment only
@@ -1142,70 +1144,83 @@ describe("moveClusterIds — largest drags smallest", () => {
     const L = sq("L", 0, 200);
     const M = sq("M", 300, 100, { attach: att("L") });
     const S = sq("S", 600, 40); // tiny, isolated
-    const shapes = [L, M, S];
-    expect(clusterOf(shapes, ["S"])).toEqual(new Set(["S"]));
-    expect(clusterOf(shapes, ["L"])).toEqual(new Set(["L", "M"]));
-    expect(clusterOf(shapes, ["S", "L"])).toEqual(new Set(["S", "L", "M"])); // union
+    expect(clusterOf([L, M, S], ["S"])).toEqual(new Set(["S"]));
+    expect(clusterOf([L, M, S], ["S", "L"])).toEqual(new Set(["S", "L", "M"]));
   });
 
-  it("5. contained (and contained-of-contained) ride every cluster member", () => {
+  it("5. contained (and contained-of-contained) ride, and so do their ⌘-followers", () => {
     const P = box("P", { x: 0, y: 0, width: 200, height: 200 });
     const Q = box("Q", { x: 20, y: 20, width: 100, height: 100 }); // inside P
     const T = box("T", { x: 30, y: 30, width: 20, height: 20 }); // inside Q (& P)
-    expect(clusterOf([P, Q, T], ["P"])).toEqual(new Set(["P", "Q", "T"]));
+    const F = box("F", { x: 300, y: 20, width: 400, height: 400, attach: att("Q") }); // big, outside P, follows Q
+    expect(clusterOf([P, Q, T, F], ["P"])).toEqual(new Set(["P", "Q", "T", "F"]));
   });
 
-  it("6. edge direction is irrelevant to the cluster", () => {
-    const A = box("A", { x: 0, y: 0, width: 100, height: 100 }); // 10000
-    const B = box("B", { x: 300, y: 0, width: 40, height: 40 }); // 1600
-    const fwd = [A, { ...B, attach: att("A") }]; // B.attach=A
-    const rev = [{ ...A, attach: att("B") }, B]; // A.attach=B
-    expect(clusterOf(fwd, ["A"])).toEqual(clusterOf(rev, ["A"]));
-    expect(clusterOf(fwd, ["B"])).toEqual(clusterOf(rev, ["B"]));
-    expect(clusterOf(fwd, ["A"])).toEqual(new Set(["A", "B"]));
-    expect(clusterOf(fwd, ["B"])).toEqual(new Set(["B"]));
-  });
-
-  it("6a. massless scribble: the rect grabs it; grabbing it drags only itself", () => {
+  it("6. massless scribble encircling a rect rides it by geometry; grabbing it drags only itself", () => {
     const R = box("R", { x: 100, y: 100, width: 50, height: 50 }); // 2500
-    const scribble: Shape = {
-      id: "sc",
-      type: "pen",
-      stroke: "#000",
-      strokeWidth: 3,
-      points: [0, 0, 300, 0, 300, 300, 0, 300, 0, 0], // encircling: bbox 300x300 ≥ R
-      attach: att("R"),
-    };
-    const shapes = [R, scribble];
+    const scribble: Shape = { id: "sc", type: "pen", stroke: "#000", strokeWidth: 3, points: [0, 0, 300, 0, 300, 300, 0, 300, 0, 0] };
     expect(clusterWeight(scribble)).toBe(0); // massless
-    expect(clusterOf(shapes, ["R"])).toEqual(new Set(["R", "sc"])); // rect drags the scribble
-    expect(clusterOf(shapes, ["sc"])).toEqual(new Set(["sc"])); // scribble alone
+    expect(clusterOf([R, scribble], ["R"])).toEqual(new Set(["R", "sc"]));
+    expect(clusterOf([R, scribble], ["sc"])).toEqual(new Set(["sc"]));
   });
 
-  it("6b. legacy 2-cycle terminates (equal sizes stay separable; a lighter cycle partner still rides)", () => {
-    // Equal-size cycle: no follow (same-size pairs must be separable), no hang.
+  it("6b. a ⌘-edge cycle terminates", () => {
     const A = box("A", { x: 0, y: 0, width: 100, height: 100, attach: att("B") });
     const B = box("B", { x: 300, y: 0, width: 100, height: 100, attach: att("A") });
-    expect(clusterOf([A, B], ["A"])).toEqual(new Set(["A"]));
-    // Unequal cycle: traversal still crosses the cycle edge for a lighter partner.
-    const L = box("L", { x: 0, y: 0, width: 100, height: 100, attach: att("S") });
-    const S = box("S", { x: 300, y: 0, width: 40, height: 40, attach: att("L") });
-    expect(clusterOf([L, S], ["L"])).toEqual(new Set(["L", "S"]));
+    expect(clusterOf([A, B], ["A"])).toEqual(new Set(["A", "B"]));
+  });
+
+  // The person's list: ~25 separate, slightly misaligned text lines of different
+  // widths, touching or overlapping by a few px — each must drag ALONE.
+  it.each([
+    [10, 0], [10, 4], [14, 0], [14, 4], [14, 6], [18, 0], [18, 4], [18, 6],
+  ])("7. a stacked list of %ipx text lines overlapping by %ipx: every line drags alone", (fontSize, overlap) => {
+    const words = ["-", "milk", "eggs and bread", "a much longer line of text", "x", "tea"];
+    const lines = words.map((w, i) => text(`l${i}`, { x: 20 + (i % 2) * 3, y: i * (fontSize - overlap), text: w, fontSize }));
+    for (const l of lines) expect(clusterOf(lines, [l.id])).toEqual(new Set([l.id]));
+  });
+
+  it("8. OVERLAP_DEPTH boundary: a lighter piece reaching ≥12px into a heavier one rides it; 11px doesn't", () => {
+    expect(OVERLAP_DEPTH).toBe(12);
+    const big = box("big", { x: 0, y: 0, width: 200, height: 40 });
+    const at = (dy: number) => box("s", { x: 50, y: 40 - dy, width: 100, height: 40 });
+    expect(clusterOf([big, at(11)], ["big"])).toEqual(new Set(["big"]));
+    expect(clusterOf([big, at(13)], ["big"])).toEqual(new Set(["big", "s"]));
+    expect(clusterOf([big, at(13)], ["s"])).toEqual(new Set(["s"])); // the lighter drags off alone
+  });
+
+  it("9. text over text: the bigger carries the smaller, equal sizes stay independent; a thin underline stroke rides", () => {
+    const long = text("long", { x: 0, y: 0, text: "a long heading line", fontSize: 18 });
+    const short = text("short", { x: 10, y: 4, text: "note", fontSize: 18 }); // deep on both axes
+    const twin = text("twin", { x: 4, y: 6, text: "a long heading line", fontSize: 18 }); // same size
+    const under: Shape = { id: "u", type: "pen", stroke: "#000", strokeWidth: 3, points: [0, 9, 80, 10] };
+    expect(clusterOf([long, short], ["long"])).toEqual(new Set(["long", "short"]));
+    expect(clusterOf([long, short], ["short"])).toEqual(new Set(["short"]));
+    expect(clusterOf([long, twin], ["long"])).toEqual(new Set(["long"]));
+    expect(clusterOf([long, under], ["long"])).toEqual(new Set(["long", "u"]));
+  });
+
+  it("10. a dragged follower leaves its ⌘-target behind even when it encloses it or a third piece overlaps both", () => {
+    const F = box("F", { x: 0, y: 0, width: 300, height: 200, attach: att("T") }); // big follower
+    const T = box("T", { x: 20, y: 20, width: 30, height: 30 }); // inside F
+    const X = box("X", { x: 10, y: 10, width: 100, height: 100 }); // overlaps F and T, F > X > T
+    expect(clusterOf([F, T, X], ["F"])).toEqual(new Set(["F", "X"]));
+    expect(clusterOf([F, T, X], ["T"])).toEqual(new Set(["T", "F", "X"])); // the target still brings it (and its contents)
   });
 });
 
 describe("drawReducer — move freeze + reattach (crossing vs intra-cluster edges)", () => {
   const attachOf = (sh?: Shape) => (sh as (Shape & { attach?: Attach }) | undefined)?.attach;
 
-  it("7. a heavier stayer whose edge points INTO the moved set is frozen (not dragged)", () => {
-    // X (40000) is attached to M (1600). Grabbing M drags only {M} (X too heavy).
-    // The freeze must keep X put — today reflow would yank X toward the moved M.
+  it("7. a stayer whose AUTO edge points INTO the moved set is frozen (not dragged)", () => {
+    // X holds a legacy (unflagged) edge to M. Grabbing M drags only {M} — an auto
+    // edge never drags — and the freeze must keep X put (reflow would yank it).
     const M = box("M", { x: 300, y: 0, width: 40, height: 40 });
-    const X = box("X", { x: 0, y: 0, width: 200, height: 200, attach: att("M") });
+    const X = box("X", { x: 0, y: 0, width: 200, height: 200, attach: auto("M") });
     let s = seeded([M, X]);
     s = drawReducer(s, { type: "beginGesture" });
     const ids = moveClusterIds(s.shapes, ["M"]);
-    expect(new Set(ids)).toEqual(new Set(["M"])); // X too heavy → not in the cluster
+    expect(new Set(ids)).toEqual(new Set(["M"])); // auto edge → not in the cluster
     s = drawReducer(s, { type: "translateShapes", ids, dx: 100, dy: 0 });
     s = drawReducer(s, { type: "endGesture" });
     expect(s.shapes.find((x) => x.id === "X")).toMatchObject({ x: 0, y: 0 }); // frozen
@@ -1216,7 +1231,7 @@ describe("drawReducer — move freeze + reattach (crossing vs intra-cluster edge
     // Move a glued pair {p,c} rigidly, then reattach the moved set: c.attach must
     // survive (today it's dropped because candidates exclude the moved set).
     const p = box("p", { x: 0, y: 0, width: 100, height: 100 });
-    const c = box("c", { x: 100, y: 40, width: 20, height: 20, attach: { id: "p", kind: "box", ax: 1, ay: 0.5, dx: 10, dy: 0 } });
+    const c = box("c", { x: 100, y: 40, width: 20, height: 20, attach: { id: "p", kind: "box", ax: 1, ay: 0.5, dx: 10, dy: 0, explicit: true } });
     let s = seeded([p, c]);
     s = drawReducer(s, { type: "beginGesture" });
     const ids = moveClusterIds(s.shapes, ["p"]); // {p,c}
@@ -1227,12 +1242,12 @@ describe("drawReducer — move freeze + reattach (crossing vs intra-cluster edge
     expect(s.shapes.find((x) => x.id === "c")).toMatchObject({ x: 300 }); // rode along
   });
 
-  it("9. a crossing edge detaches on drop when dragged far (grab the small one)", () => {
+  it("9. a ⌘-follower dragged out of reach without the modifier detaches", () => {
     const L = box("L", { x: 0, y: 0, width: 100, height: 100 });
-    const S: Shape = { ...box("S", { x: 100, y: 40, width: 20, height: 20 }), attach: { id: "L", kind: "box", ax: 1, ay: 0.5, dx: 10, dy: 0 } } as Shape;
+    const S: Shape = { ...box("S", { x: 100, y: 40, width: 20, height: 20 }), attach: { id: "L", kind: "box", ax: 1, ay: 0.5, dx: 10, dy: 0, explicit: true } } as Shape;
     let s = seeded([L, S]);
     s = drawReducer(s, { type: "beginGesture" });
-    const ids = moveClusterIds(s.shapes, ["S"]); // {S} — L too heavy to drag
+    const ids = moveClusterIds(s.shapes, ["S"]); // {S} — a follower never pulls its target
     expect(new Set(ids)).toEqual(new Set(["S"]));
     s = drawReducer(s, { type: "translateShapes", ids, dx: 300, dy: 0 });
     s = drawReducer(s, { type: "reattach", ids });
@@ -1244,7 +1259,7 @@ describe("drawReducer — move freeze + reattach (crossing vs intra-cluster edge
   it("10. a stayer's stale edge is re-evaluated at drop (cleared when it abuts nothing)", () => {
     // X (heavy) is frozen while M departs; at drop X's stale edge to M is dropped.
     const M = box("M", { x: 300, y: 0, width: 40, height: 40 });
-    const X = box("X", { x: 0, y: 0, width: 200, height: 200, attach: att("M") });
+    const X = box("X", { x: 0, y: 0, width: 200, height: 200, attach: auto("M") });
     let s = seeded([M, X]);
     s = drawReducer(s, { type: "beginGesture" });
     const ids = moveClusterIds(s.shapes, ["M"]); // {M}
@@ -1255,16 +1270,38 @@ describe("drawReducer — move freeze + reattach (crossing vs intra-cluster edge
     expect(s.shapes.find((x) => x.id === "X")).toMatchObject({ x: 0 }); // never moved
   });
 
-  it("11. reattach re-glues a still-adjacent parent after a tiny drag (does NOT detach)", () => {
+  it("11. sticky: a ⌘-follower re-dropped within reach WITHOUT the modifier stays attached, re-stamped", () => {
     const L = box("L", { x: 0, y: 0, width: 100, height: 100 });
-    const S: Shape = { ...box("S", { x: 100, y: 40, width: 20, height: 20 }), attach: { id: "L", kind: "box", ax: 1, ay: 0.5, dx: 10, dy: 0 } } as Shape;
+    const S: Shape = { ...box("S", { x: 100, y: 40, width: 20, height: 20 }), attach: { id: "L", kind: "box", ax: 1, ay: 0.5, dx: 10, dy: 0, explicit: true } } as Shape;
     let s = seeded([L, S]);
     s = drawReducer(s, { type: "beginGesture" });
     const ids = moveClusterIds(s.shapes, ["S"]); // {S}
     s = drawReducer(s, { type: "translateShapes", ids, dx: 5, dy: 0 }); // still within ATTACH_DIST
     s = drawReducer(s, { type: "reattach", ids });
     s = drawReducer(s, { type: "endGesture" });
-    expect(attachOf(s.shapes.find((x) => x.id === "S"))?.id).toBe("L"); // stays glued
+    expect(attachOf(s.shapes.find((x) => x.id === "S"))).toEqual({ id: "L", kind: "box", ax: 1, ay: 0.5, dx: 15, dy: 0, explicit: true });
+  });
+
+  it("11a. dropped touching a border: no attach without ⌘; with ⌘ only the GRABBED piece attaches (explicit), never a rider", () => {
+    // B (grabbed) carries rider r (lying on it); both end up touching W's left edge.
+    const W = box("W", { x: 200, y: 0, width: 100, height: 100 });
+    const B = box("B", { x: 0, y: 0, width: 60, height: 100 });
+    const r = box("r", { x: 30, y: 40, width: 30, height: 20 }); // inside B → rides
+    const drop = (explicitAttach: boolean) => {
+      let s = drawReducer(seeded([W, B, r]), { type: "beginGesture" });
+      const ids = moveClusterIds(s.shapes, ["B"]);
+      expect(new Set(ids)).toEqual(new Set(["B", "r"]));
+      s = drawReducer(s, { type: "translateShapes", ids, dx: 135, dy: 0 }); // B's right edge at 195, 5px off W
+      s = drawReducer(s, { type: "reattach", ids, seedIds: ["B"], explicitAttach });
+      return drawReducer(s, { type: "endGesture" });
+    };
+    const plain = drop(false);
+    expect(plain.shapes.map((x) => attachOf(x))).toEqual([undefined, undefined, undefined]);
+    const glued = drop(true);
+    expect(attachOf(glued.shapes.find((x) => x.id === "B"))).toMatchObject({ id: "W", ax: 0, explicit: true });
+    expect(attachOf(glued.shapes.find((x) => x.id === "r"))).toBeUndefined();
+    // …and now B FOLLOWS W, though B is the smaller.
+    expect(clusterOf(glued.shapes, ["W"])).toEqual(new Set(["W", "B", "r"]));
   });
 });
 
@@ -1295,7 +1332,7 @@ describe("drawReducer — direction-agnostic resize (commitResize / reflowChildr
 
   it("14. commitResize never repositions the resized shape (no snap-back) + refreshes its anchor", () => {
     const N = box("N", { x: 0, y: 0, width: 100, height: 100 });
-    const S = box("S", { x: 100, y: 40, width: 20, height: 20, attach: { id: "N", kind: "box", ax: 1, ay: 0.5, dx: 10, dy: 0 } });
+    const S = box("S", { x: 100, y: 40, width: 20, height: 20, attach: { id: "N", kind: "box", ax: 1, ay: 0.5, dx: 10, dy: 0, explicit: true } });
     let s = seeded([N, S]);
     s = drawReducer(s, { type: "beginGesture" });
     s = drawReducer(s, { type: "commitResize", id: "S", patch: { width: 40 } });
@@ -1303,7 +1340,7 @@ describe("drawReducer — direction-agnostic resize (commitResize / reflowChildr
     const sNew = s.shapes.find((x) => x.id === "S")!;
     expect(sNew).toMatchObject({ x: 100, y: 40, width: 40 }); // EXACTLY the patch — no yank-back
     const a = attachOf(sNew)!;
-    expect(a.id).toBe("N");
+    expect(a).toMatchObject({ id: "N", explicit: true }); // the refreshed edge keeps its kind
     expect(a.kind === "box" && a.dx).toBeCloseTo(20); // anchor consistent with the new geometry
   });
 
@@ -1354,7 +1391,7 @@ describe("drawReducer — direction-agnostic resize (commitResize / reflowChildr
       height: 100,
       dataBase64: "x",
       mediaType: "image/png",
-      attach: { id: "R", kind: "box", ax: 0, ay: 0.5, dx: -100, dy: 0 },
+      attach: { id: "R", kind: "box", ax: 0, ay: 0.5, dx: -100, dy: 0, explicit: true },
     } as Shape;
     const R = box("R", { x: 200, y: 40, width: 20, height: 20 });
     let s = seeded([I, R]);
@@ -1413,26 +1450,34 @@ describe("drawReducer — direction-agnostic resize (commitResize / reflowChildr
 describe("drawReducer — attach-on-create + paste glue", () => {
   const attachOf = (sh?: Shape) => (sh as (Shape & { attach?: Attach }) | undefined)?.attach;
 
-  it("19. a pen stroke drawn along a shape edge attaches on release", () => {
-    let s = seeded([box("r", { x: 0, y: 0, width: 100, height: 100 })]);
-    s = drawReducer(s, { type: "setTool", tool: "pen" });
-    s = drawReducer(s, { type: "beginDraw", shape: { id: "pn", type: "pen", stroke: "#fff", strokeWidth: 3, points: [100, 20] } });
-    s = drawReducer(s, { type: "extendFreehand", point: { x: 104, y: 50 } });
-    s = drawReducer(s, { type: "extendFreehand", point: { x: 100, y: 80 } });
-    s = drawReducer(s, { type: "endDraw" });
-    expect(attachOf(s.shapes.find((x) => x.id === "pn"))?.id).toBe("r"); // glued to r's right edge
-    expect(new Set(moveClusterIds(s.shapes, ["r"]))).toEqual(new Set(["r", "pn"])); // rect drags it
+  it("19. a pen stroke drawn just outside a shape edge attaches on release only with ⌘ held", () => {
+    const draw = (explicitAttach?: boolean) => {
+      let s = seeded([box("r", { x: 0, y: 0, width: 100, height: 100 })]);
+      s = drawReducer(s, { type: "setTool", tool: "pen" });
+      s = drawReducer(s, { type: "beginDraw", shape: { id: "pn", type: "pen", stroke: "#fff", strokeWidth: 3, points: [104, 20] } });
+      s = drawReducer(s, { type: "extendFreehand", point: { x: 108, y: 50 } });
+      s = drawReducer(s, { type: "extendFreehand", point: { x: 104, y: 80 } });
+      return drawReducer(s, { type: "endDraw", explicitAttach });
+    };
+    const plain = draw();
+    expect(attachOf(plain.shapes.find((x) => x.id === "pn"))).toBeUndefined();
+    expect(new Set(moveClusterIds(plain.shapes, ["r"]))).toEqual(new Set(["r"])); // outside → independent
+    const glued = draw(true);
+    expect(attachOf(glued.shapes.find((x) => x.id === "pn"))).toMatchObject({ id: "r", explicit: true }); // r's right edge
+    expect(new Set(moveClusterIds(glued.shapes, ["r"]))).toEqual(new Set(["r", "pn"])); // rect brings it
   });
 
-  it("20. addShapes { detectAttach } stamps an edge-adjacent shape, not a centered one; off by default", () => {
+  it("20. addShapes { detectAttach } bonds a text placed inside; an edge-adjacent one only with explicitAttach; off by default", () => {
     const p = box("p", { x: 0, y: 0, width: 100, height: 100 });
-    // adjacent to p's right edge + flag → attaches
+    // adjacent to p's right edge: no bond without ⌘, an explicit one with it
     let s = drawReducer(seeded([p]), { type: "addShapes", detectAttach: true, shapes: [text("adj", { x: 100, y: 44, text: "hi", fontSize: 18 })] });
-    expect(attachOf(s.shapes.find((x) => x.id === "adj"))?.id).toBe("p");
+    expect(attachOf(s.shapes.find((x) => x.id === "adj"))).toBeUndefined();
+    s = drawReducer(seeded([p]), { type: "addShapes", detectAttach: true, explicitAttach: true, shapes: [text("adj", { x: 100, y: 44, text: "hi", fontSize: 18 })] });
+    expect(attachOf(s.shapes.find((x) => x.id === "adj"))).toMatchObject({ id: "p", explicit: true });
     // centered inside + flag → TEXT center-anchors (typography: a caption keeps
     // its center offset through parent resizes; non-text stays containment-only)
     s = drawReducer(seeded([p]), { type: "addShapes", detectAttach: true, shapes: [text("mid", { x: 40, y: 44, text: "hi", fontSize: 18 })] });
-    expect(attachOf(s.shapes.find((x) => x.id === "mid"))).toMatchObject({ id: "p", kind: "box", ax: 0.5, ay: 0.5 });
+    expect(attachOf(s.shapes.find((x) => x.id === "mid"))).toEqual({ id: "p", kind: "box", ax: 0.5, ay: 0.5, dx: expect.any(Number), dy: expect.any(Number) }); // auto (unflagged)
     // adjacent, WITHOUT the flag → never stamped
     s = drawReducer(seeded([p]), { type: "addShapes", shapes: [text("noflag", { x: 100, y: 44, text: "hi", fontSize: 18 })] });
     expect(attachOf(s.shapes.find((x) => x.id === "noflag"))).toBeUndefined();
@@ -1440,7 +1485,7 @@ describe("drawReducer — attach-on-create + paste glue", () => {
 
   it("21. paste (clonePastedShapes): intra-batch attach + binds remapped & kept; external edges dropped", () => {
     const P = box("P", { x: 0, y: 0, width: 100, height: 100 });
-    const C = box("C", { x: 100, y: 40, width: 20, height: 20, attach: { id: "P", kind: "box", ax: 1, ay: 0.5, dx: 10, dy: 0 } });
+    const C = box("C", { x: 100, y: 40, width: 20, height: 20, attach: { id: "P", kind: "box", ax: 1, ay: 0.5, dx: 10, dy: 0, explicit: true } });
     const A: Shape = { id: "A", type: "arrow", stroke: "#fff", strokeWidth: 3, points: [200, 50, 100, 50], bindEnd: { id: "P", angle: 0, gap: 5 } };
     const E = box("E", { x: 400, y: 0, width: 20, height: 20, attach: { id: "outside", kind: "box", ax: 0, ay: 0.5, dx: 0, dy: 0 } });
     let n = 0;
@@ -1448,7 +1493,7 @@ describe("drawReducer — attach-on-create + paste glue", () => {
     const [Pn, Cn, An, En] = out;
     expect(Pn.id).toBe("new0");
     expect(Pn).toMatchObject({ x: 16, y: 16 }); // translated by the offset
-    expect(attachOf(Cn)?.id).toBe("new0"); // intra-batch attach remapped to the copy
+    expect(attachOf(Cn)).toMatchObject({ id: "new0", explicit: true }); // intra-batch attach remapped to the copy, kind kept
     expect((An as Shape & { bindEnd?: { id: string } }).bindEnd?.id).toBe("new0"); // bind remapped
     expect(attachOf(En)).toBeUndefined(); // external edge dropped, not re-detected
   });
@@ -2087,7 +2132,7 @@ describe("drawReducer — viewport-scaled thresholds (minSize / distScale)", () 
       let s = seeded([target]);
       s = drawReducer(s, { type: "beginDraw", shape: box("r1", { x: 140, y: 20, width: 0, height: 0 }) });
       s = drawReducer(s, { type: "updateDraw", point: { x: 220, y: 80 } });
-      s = drawReducer(s, { type: "endDraw", distScale });
+      s = drawReducer(s, { type: "endDraw", distScale, explicitAttach: true });
       return s.shapes.find((sh) => sh.id === "r1")!;
     };
     expect(drawRect(undefined).attach).toBeUndefined();
@@ -2100,7 +2145,7 @@ describe("drawReducer — viewport-scaled thresholds (minSize / distScale)", () 
     const run = (distScale?: number) => {
       let s = seeded([target, mover]);
       s = drawReducer(s, { type: "beginGesture" });
-      s = drawReducer(s, { type: "reattach", ids: ["m"], distScale });
+      s = drawReducer(s, { type: "reattach", ids: ["m"], distScale, explicitAttach: true });
       return s.shapes.find((sh) => sh.id === "m")!;
     };
     expect(run(undefined).attach).toBeUndefined(); // 40px gap > 16
@@ -2114,6 +2159,7 @@ describe("drawReducer — viewport-scaled thresholds (minSize / distScale)", () 
       s = drawReducer(s, {
         type: "addShapes",
         detectAttach: true,
+        explicitAttach: true,
         distScale,
         shapes: [text("n", { x: 130, y: 40 })],
       });
@@ -2153,7 +2199,7 @@ describe("drawReducer — zoom-glued edges survive resize/crop (distScale on com
   const glued = () => {
     const a = box("A", { x: 0, y: 0, width: 100, height: 100 });
     // 40px gap: valid glue at distScale 4 (ATTACH_DIST 16 → 64), invalid at 1.
-    const b = box("B", { x: 140, y: 20, width: 40, height: 40, attach: { id: "A", kind: "box", ax: 1, ay: 0, dx: 60, dy: 20 } as Attach });
+    const b = box("B", { x: 140, y: 20, width: 40, height: 40, attach: { id: "A", kind: "box", ax: 1, ay: 0, dx: 60, dy: 20, explicit: true } as Attach });
     return seeded([a, b]);
   };
 
@@ -2175,7 +2221,7 @@ describe("drawReducer — zoom-glued edges survive resize/crop (distScale on com
 
   it("cropImage keeps a zoom-glued attach when given the creating distScale", () => {
     const a = box("A", { x: 0, y: 0, width: 100, height: 100 });
-    const img: Shape = { id: "I", type: "image", stroke: "#000", strokeWidth: 1, x: 140, y: 20, width: 40, height: 40, dataBase64: "", mediaType: "image/png", attach: { id: "A", kind: "box", ax: 1, ay: 0, dx: 60, dy: 20 } };
+    const img: Shape = { id: "I", type: "image", stroke: "#000", strokeWidth: 1, x: 140, y: 20, width: 40, height: 40, dataBase64: "", mediaType: "image/png", attach: { id: "A", kind: "box", ax: 1, ay: 0, dx: 60, dy: 20, explicit: true } };
     let s = seeded([a, img]);
     s = drawReducer(s, { type: "cropImage", id: "I", box: { x: 140, y: 20, width: 38, height: 38 }, crop: { x: 1, y: 1, width: 30, height: 30 }, distScale: 4 });
     expect(s.shapes.find((sh) => sh.id === "I")!.attach?.id).toBe("A");
@@ -3345,7 +3391,7 @@ describe("diamond — the third shape-cluster variant", () => {
     // RIGHT vertex (180,130): along dir 0 the border is at exactly hx=40.
     const target = dia("d");
     const child = box("r", { x: 184, y: 122, width: 16, height: 16 }); // center (192,130), 12 beyond the vertex
-    const at = attachAt(child, [target, child], 1) as Attach & { kind: "radial" };
+    const at = attachAt(child, [target, child], 1, true) as Attach & { kind: "radial" };
     expect(at).toBeTruthy();
     expect(at.kind).toBe("radial");
     expect(at.id).toBe("d");
@@ -3471,10 +3517,10 @@ describe("pencil-doodle merge — a pen started on a pen becomes one unit", () =
 
   /** Draw a pen stroke start→…→end via the REAL begin/extend/end actions (so the
    *  merge runs exactly as it does live). distScale 1 → PEN_MERGE_DIST world px. */
-  const drawPen = (s: DrawState, id: string, pts: Array<[number, number]>): DrawState => {
+  const drawPen = (s: DrawState, id: string, pts: Array<[number, number]>, explicitAttach?: boolean): DrawState => {
     s = drawReducer(s, { type: "beginDraw", shape: pen(id, [pts[0][0], pts[0][1]]) });
     for (let i = 1; i < pts.length; i++) s = drawReducer(s, { type: "extendFreehand", point: { x: pts[i][0], y: pts[i][1] } });
-    return drawReducer(s, { type: "endDraw", minSize: 2, distScale: 1 });
+    return drawReducer(s, { type: "endDraw", minSize: 2, distScale: 1, explicitAttach });
   };
   const shape = (s: DrawState, id: string): Shape => s.shapes.find((x) => x.id === id)!;
 
@@ -3698,10 +3744,10 @@ describe("pencil-doodle merge — a pen started on a pen becomes one unit", () =
 
   it("joining a MANUAL group severs the draft's outward attach; a doodle cluster keeps it", () => {
     const base: Shape[] = [pen("p", [0, 50, 50, 50]), box("C", { x: 200, y: 0, width: 100, height: 100 })];
-    // (a) loose seed → doodle cluster: the draft KEEPS its attach to C (a massless
+    // (a) loose seed → doodle cluster: the draft KEEPS its ⌘-attach to C (a massless
     // annotation follows the shape it's drawn against). This also proves attach fires.
     let s = seeded(base);
-    s = drawPen(s, "d", [[25, 50], [199, 60]]); // starts on 'p', far end edge-touches C
+    s = drawPen(s, "d", [[25, 50], [199, 60]], true); // starts on 'p', far end edge-touches C, ⌘ held
     expect(shape(s, "d").groupPath?.[0]).toBe(DOODLE_GID_PREFIX + "p");
     expect((shape(s, "d") as { attach?: Attach }).attach?.id).toBe("C");
     // (b) seed in a MANUAL ⌘G group → the draft joins 'g' but its OUTWARD attach severs
@@ -3709,7 +3755,7 @@ describe("pencil-doodle merge — a pen started on a pen becomes one unit", () =
     let s2 = seeded([...base, pen("q", [0, 60, 50, 60])]);
     s2 = drawReducer(s2, { type: "select", ids: ["p", "q"] });
     s2 = drawReducer(s2, { type: "groupSelection", gid: "g" });
-    s2 = drawPen(s2, "d", [[25, 50], [199, 60]]);
+    s2 = drawPen(s2, "d", [[25, 50], [199, 60]], true);
     expect(shape(s2, "d").groupPath).toEqual(["g"]);
     expect((shape(s2, "d") as { attach?: Attach }).attach).toBeUndefined();
   });

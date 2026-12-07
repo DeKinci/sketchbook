@@ -180,6 +180,9 @@ interface EditSession {
    *  rides the shape on move/resize without needing its wide box to sit fully
    *  inside the shape (which geometric attach would require). */
   captionOf?: string;
+  /** ⌘/Ctrl was held at the placing click: the commit attaches the text
+   *  explicitly to a border it touches (inside or outside). */
+  explicitAttach?: boolean;
 }
 
 /**
@@ -462,6 +465,9 @@ export function DrawEditor({
 
   // ── Space-held panning ───────────────────────────────────────────────────────
   const [spaceHeld, setSpaceHeld] = useState(false);
+  // ⌘/Ctrl held, from the root's key events (the canvas also reads pointer
+  // events' flags): the modifier that attaches a dropped/drawn piece to a border.
+  const [glueKeyHeld, setGlueKeyHeld] = useState(false);
   const onSpaceKey = useCallback(
     (e: ReactKeyboardEvent, down: boolean) => {
       if (policy === "fixed" || e.key !== " ") return false;
@@ -519,7 +525,7 @@ export function DrawEditor({
   const cropControlRef = useRef<CropControl | null>(null);
 
   const startText = useCallback(
-    (x: number, y: number, captionOf?: string) => {
+    (x: number, y: number, captionOf?: string, explicitAttach?: boolean) => {
       const s = stateRef.current;
       setValue("");
       if (captionOf) {
@@ -539,7 +545,7 @@ export function DrawEditor({
       // diamond/ellipse has a smaller, non-rectangular interior) and is what made a
       // label wrap the instant you typed. Wrapping is now an explicit choice: drag
       // the text's side handle to fix a width (that stamps `width` → it wraps).
-      setSession({ kind: "new-text", id: null, x, y, fontSize: fontForStroke(s.strokeWidth), color: s.color, fill: s.fill, maxWidth: undefined, gx: 0, gy: 0, anchorX: x, anchorY: y });
+      setSession({ kind: "new-text", id: null, x, y, fontSize: fontForStroke(s.strokeWidth), color: s.color, fill: s.fill, maxWidth: undefined, gx: 0, gy: 0, anchorX: x, anchorY: y, ...(explicitAttach && { explicitAttach }) });
     },
     []
   );
@@ -595,7 +601,8 @@ export function DrawEditor({
         const y = cur.anchorY - cur.gy * size.height;
         dispatch({
           type: "addShapes",
-          detectAttach: true, // a placed text glues to a shape it's dropped against
+          detectAttach: true, // a placed text bonds to a container it lies fully inside…
+          explicitAttach: !!cur.explicitAttach, // …or, ⌘/Ctrl-placed, to a border it touches
           distScale: distScale(), // screen-true glue range, same as every other placement
           shapes: [
             {
@@ -610,10 +617,11 @@ export function DrawEditor({
               ...(width !== undefined && { width }),
               ...(cur.fill && { fill: cur.fill }),
               ...(cur.align && { align: cur.align }),
-              // A double-click caption bonds to its KNOWN shape (center box-bond),
-              // so its free-growing box need not sit fully inside — detectAttach
-              // keeps a pre-set attach (it only fills an empty one).
-              ...(cur.captionOf && { attach: { id: cur.captionOf, kind: "box" as const, ax: 0.5, ay: 0.5, dx: 0, dy: 0 } }),
+              // A double-click caption bonds to its KNOWN shape (an EXPLICIT center
+              // box-bond — it follows the shape whatever their sizes), so its
+              // free-growing box need not sit fully inside — detectAttach keeps a
+              // pre-set attach (it only fills an empty one).
+              ...(cur.captionOf && { attach: { id: cur.captionOf, kind: "box" as const, ax: 0.5, ay: 0.5, dx: 0, dy: 0, explicit: true as const } }),
             },
           ],
         });
@@ -894,7 +902,7 @@ export function DrawEditor({
 
 
   const addImageFile = useCallback(
-    async (file: File, cx: number, cy: number, detectAttach = false) => {
+    async (file: File, cx: number, cy: number, detectAttach = false, explicitAttach = false) => {
       if (!file.type.startsWith("image/")) return;
       const att = await (imageToDataRef.current ?? defaultImageToData)(file);
       const img = new Image();
@@ -929,7 +937,7 @@ export function DrawEditor({
         mediaType: att.mediaType,
         ...(svg ? { svg } : {}),
       };
-      dispatch({ type: "addShapes", shapes: [shape], detectAttach, distScale: distScale() });
+      dispatch({ type: "addShapes", shapes: [shape], detectAttach, explicitAttach, distScale: distScale() });
       dispatch({ type: "setTool", tool: "select" });
     },
     [dispatch, policy, visibleRect, distScale]
@@ -937,8 +945,8 @@ export function DrawEditor({
   /** All paste/drop/pick call sites funnel here — a rejected file (over the size
    *  cap, undecodable) must surface, not vanish as an unhandled rejection. */
   const addImageSafe = useCallback(
-    (file: File, cx: number, cy: number, detectAttach = false) =>
-      addImageFile(file, cx, cy, detectAttach).catch((e) =>
+    (file: File, cx: number, cy: number, detectAttach = false, explicitAttach = false) =>
+      addImageFile(file, cx, cy, detectAttach, explicitAttach).catch((e) =>
         notify(`Couldn't add image: ${e instanceof Error ? e.message : e}`)
       ),
     [addImageFile, notify]
@@ -946,7 +954,8 @@ export function DrawEditor({
   const addTextValue = useCallback(
     (text: string, x: number, y: number) => {
       const s = stateRef.current;
-      // A placed text is a single piece of new content → auto-attach if edge-adjacent.
+      // A placed text is a single piece of new content → it bonds to a container
+      // it lands fully inside (pasting holds ⌘, so it never attaches explicitly).
       dispatch({
         type: "addShapes",
         detectAttach: true,
@@ -1002,7 +1011,7 @@ export function DrawEditor({
           const c = pastePoint();
           void (async () => {
             // A board FILE always imports as a board (host opt-in), wherever it
-            // lands; a plain image places as an auto-attaching shape.
+            // lands; a plain image places as a single new shape.
             if (onImportBoardRef.current) {
               const boardDoc = await parseBoardFile(file);
               if (boardDoc) {
@@ -1063,9 +1072,11 @@ export function DrawEditor({
         rect && v
           ? screenToLogical(v, { x: e.clientX - rect.left, y: e.clientY - rect.top })
           : viewCenterLogical();
-      // Only a lone dropped image auto-attaches; a multi-file cascade (fixed +12
-      // offsets, within ATTACH_DIST) must NOT chain-glue into a stack. A board
-      // FILE among them always imports as a board instead (host opt-in).
+      // Only a lone dropped image may attach (⌘/Ctrl held at the drop → to a
+      // border it touches); a multi-file cascade (fixed +12 offsets, within
+      // ATTACH_DIST) must NOT chain-glue into a stack. A board FILE among them
+      // always imports as a board instead (host opt-in).
+      const glue = e.metaKey || e.ctrlKey;
       files.forEach(
         (f, i) =>
           void (async () => {
@@ -1076,7 +1087,7 @@ export function DrawEditor({
                 return;
               }
             }
-            await addImageSafe(f, drop.x + i * 12, drop.y + i * 12, files.length === 1);
+            await addImageSafe(f, drop.x + i * 12, drop.y + i * 12, files.length === 1, files.length === 1 && glue);
           })()
       );
     },
@@ -1090,7 +1101,7 @@ export function DrawEditor({
     (e: React.ChangeEvent<HTMLInputElement>) => {
       const files = Array.from(e.target.files ?? []).filter((f) => f.type.startsWith("image/"));
       const c = viewCenterLogical();
-      // Only a single picked image auto-attaches; a cascade must not chain-glue.
+      // Only a single picked image may attach; a cascade must not chain-glue.
       files.forEach((f, i) => void addImageSafe(f, c.x + i * 16, c.y + i * 16, files.length === 1));
       e.target.value = ""; // allow re-selecting the same file
     },
@@ -1267,6 +1278,9 @@ export function DrawEditor({
   // hosts render in their shortcut lists).
   const onKeyDown = useCallback(
     (e: ReactKeyboardEvent) => {
+      // FIRST, before every early return and the ⌘-shortcut branch: track the
+      // glue modifier (a bare Meta/Control keydown has metaKey/ctrlKey set).
+      setGlueKeyHeld(e.metaKey || e.ctrlKey);
       if (session) return;
       const t = e.target as HTMLElement | null;
       if (t && (t.tagName === "INPUT" || t.tagName === "TEXTAREA")) return;
@@ -1443,11 +1457,15 @@ export function DrawEditor({
   // Space release ends pan-mode; losing focus does too (a keyup can land elsewhere).
   const onKeyUp = useCallback(
     (e: ReactKeyboardEvent) => {
+      setGlueKeyHeld(e.metaKey || e.ctrlKey);
       if (e.key === " ") onSpaceKey(e, false);
     },
     [onSpaceKey]
   );
-  const onRootBlur = useCallback(() => setSpaceHeld(false), []);
+  const onRootBlur = useCallback(() => {
+    setSpaceHeld(false);
+    setGlueKeyHeld(false);
+  }, []);
 
   const editingId = session?.kind === "edit-text" ? session.id : null;
 
@@ -1569,6 +1587,7 @@ export function DrawEditor({
               editingId={editingId}
               croppingId={croppingId}
               onTextClick={startText}
+              glueKeyHeld={glueKeyHeld}
               onEditText={startEditText}
               onCropImage={onCropImage}
               onCropApply={onCropApply}
