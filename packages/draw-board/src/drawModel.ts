@@ -27,8 +27,10 @@ export const isShapeTool = (t: Tool): t is ShapeTool => (SHAPE_TOOLS as readonly
 
 /** A shape attached to ONE parent shape, stored child→parent. Two kinds:
  *   - EXPLICIT (`explicit: true`) — a deliberate attachment: made by a ⌘/Ctrl-held
- *     drop or draw finish against a border (inside or OUTSIDE it), a double-click
- *     caption, or a migrated legacy label. It is DIRECTED for moves: dragging the
+ *     drop, draw finish or text/image placement against a border (inside or
+ *     OUTSIDE it; a text ⌘-placed or ⌘-dropped fully inside a container gets an
+ *     explicit inside bond), a double-click caption, or a migrated legacy label.
+ *     It is DIRECTED for moves: dragging the
  *     target brings the follower, whatever their sizes ({@link moveClusterIds});
  *     dragging the follower alone never pulls the target. A follower re-dropped
  *     within reach of the same target stays attached (sticky); dragged out of
@@ -1394,7 +1396,8 @@ export function reflowBindings(shapes: Shape[]): Shape[] {
 
 /** The OUTSIDE skirt of a ⌘/Ctrl attachment: how far (screen px, × distScale)
  *  from a border a piece may land and still attach explicitly. Auto glue has no
- *  outside skirt — only {@link OVERLAP_DEPTH}'s inside one. */
+ *  skirt at all (only the text-fully-inside bond); overlap riding is judged by
+ *  {@link OVERLAP_DEPTH}'s inside skirt and never stored. */
 export const ATTACH_DIST = 16;
 // A child edge counts as "on" a parent side only when its edge is within this
 // LITERAL near-touch distance of the parent's edge — a fixed tolerance, NOT a
@@ -1674,29 +1677,35 @@ function reflowAll(shapes: Shape[], skip: Set<string>): Shape[] {
  *  container set are excluded. */
 export function containedIds(shapes: Shape[], containerIds: string[]): string[] {
   const byId = new Map(shapes.map((s) => [s.id, s]));
-  const boxes = containerIds
-    .map((id) => byId.get(id))
-    .filter((s): s is Shape => !!s && CONTAINER_TYPES.has(s.type))
-    .map(boundingBox);
+  const boxes = containerBoxes(byId, containerIds);
   if (!boxes.length) return [];
   const set = new Set(containerIds);
-  const inside = (sh: Shape) => {
-    const b = boundingBox(sh);
-    return boxes.some(
-      (A) =>
-        b.x >= A.x &&
-        b.y >= A.y &&
-        b.x + b.width <= A.x + A.width &&
-        b.y + b.height <= A.y + A.height &&
-        (b.width < A.width - CLUSTER_EPS || b.height < A.height - CLUSTER_EPS)
-    );
-  };
   const out: string[] = [];
   for (const [, memberIds] of unitPartition(shapes)) {
     if (memberIds.some((id) => set.has(id))) continue; // the containers' own units
-    if (memberIds.every((id) => inside(byId.get(id)!))) out.push(...memberIds);
+    if (memberIds.every((id) => insideAny(boundingBox(byId.get(id)!), boxes))) out.push(...memberIds);
   }
   return out;
+}
+
+/** The boxes of the area-shape (container) members among `ids`. */
+function containerBoxes(byId: Map<string, Shape>, ids: string[]): Box[] {
+  return ids
+    .map((id) => byId.get(id))
+    .filter((s): s is Shape => !!s && CONTAINER_TYPES.has(s.type))
+    .map(boundingBox);
+}
+
+/** Whether `b` lies PROPERLY inside one of `boxes` ({@link containedIds}). */
+function insideAny(b: Box, boxes: Box[]): boolean {
+  return boxes.some(
+    (A) =>
+      b.x >= A.x &&
+      b.y >= A.y &&
+      b.x + b.width <= A.x + A.width &&
+      b.y + b.height <= A.y + A.height &&
+      (b.width < A.width - CLUSTER_EPS || b.height < A.height - CLUSTER_EPS)
+  );
 }
 
 /** Overlap-riding weight (the heavier of two overlapping pieces carries the
@@ -2044,8 +2053,9 @@ function unitWeight(byId: Map<string, Shape>, memberIds: string[]): number {
  * anywhere in the BFS: a follower dragged on its own leaves its target behind
  * even when it overlaps or encloses it (else the pair would weld through
  * geometry). Auto stored edges never drag. Admission is atomic per unit; each
- * unit is visited once (terminates on cyclic `attach` data). Pure; O(units²)
- * worst case at drag start, but shape counts are small.
+ * unit is visited once (terminates on cyclic `attach` data). Pure; each admitted
+ * unit scans only the units not yet admitted, so it is O(admitted × units) and
+ * near-linear when a drag carries most of the board.
  */
 export function moveClusterIds(shapes: Shape[], seedIds: string[]): string[] {
   const byId = new Map(shapes.map((s) => [s.id, s]));
@@ -2059,37 +2069,43 @@ export function moveClusterIds(shapes: Shape[], seedIds: string[]): string[] {
   };
   // Ink boxes of each unit's overlap-capable (non-connector) members.
   const inkOf = new Map<string, Box[]>();
+  // Member bounding boxes per unit, for containment (built once — not per admitted unit).
+  const bboxOf = new Map<string, Box[]>();
   for (const [key, memberIds] of units) {
     inkOf.set(key, memberIds.map((id) => byId.get(id)!).filter((sh) => !isConnector(sh)).map(inkBox));
+    bboxOf.set(key, memberIds.map((id) => boundingBox(byId.get(id)!)));
   }
   const cluster = new Set<string>(); // unit keys
   const queue: string[] = [];
+  // Units (b)/(c) may still admit: neither admitted nor a seed's ⌘-target. Each
+  // admitted unit scans only these, so a drag that admits most of the board
+  // (select-all, a background card) stays near-linear.
+  const rest = new Set(units.keys());
   const admit = (key: string) => {
     if (cluster.has(key)) return;
     cluster.add(key);
+    rest.delete(key);
     queue.push(key);
   };
   for (const seedId of seedIds) {
     const seed = byId.get(seedId);
     if (seed) admit(rootUnitKeyOf(seed));
   }
-  const seedTargets = new Set<string>();
-  for (const key of cluster) for (const t of targets.get(key) ?? []) if (!cluster.has(t)) seedTargets.add(t);
-  while (queue.length) {
-    const cur = queue.shift()!;
+  for (const key of cluster) for (const t of targets.get(key) ?? []) rest.delete(t);
+  for (let qi = 0; qi < queue.length; qi++) {
+    const cur = queue[qi];
     for (const f of followers.get(cur) ?? []) admit(f);
     const curInk = inkOf.get(cur) ?? [];
     const curW = weightOf(cur);
-    if (curInk.length) {
-      for (const [key, ink] of inkOf) {
-        if (cluster.has(key) || seedTargets.has(key) || !ink.length) continue;
-        if (weightOf(key) >= curW - CLUSTER_EPS) continue;
-        if (ink.some((v) => curInk.some((u) => overlapsDeep(u, v)))) admit(key);
-      }
-    }
-    for (const id of containedIds(shapes, units.get(cur) ?? [])) {
-      const key = rootUnitKeyOf(byId.get(id)!);
-      if (!seedTargets.has(key)) admit(key);
+    const containers = containerBoxes(byId, units.get(cur) ?? []);
+    for (const key of rest) {
+      const ink = inkOf.get(key)!;
+      const rides =
+        curInk.length > 0 &&
+        ink.length > 0 &&
+        weightOf(key) < curW - CLUSTER_EPS &&
+        ink.some((v) => curInk.some((u) => overlapsDeep(u, v)));
+      if (rides || (containers.length > 0 && bboxOf.get(key)!.every((b) => insideAny(b, containers)))) admit(key);
     }
   }
   const ids = new Set<string>();

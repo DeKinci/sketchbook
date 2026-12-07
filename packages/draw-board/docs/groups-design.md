@@ -150,7 +150,9 @@ AABB outline each; loose shapes get per-shape outlines.
 ## Move / scale / edit semantics
 
 **Move**: unit BFS as above. Drag-preview glue highlight operates at unit
-level (highlight the would-be partner unit's bounds, not a lone member box).
+level (highlight the would-be partner unit's bounds, not a lone member box),
+shows only while ⌘/Ctrl is held, and only for the grabbed units (riders never
+⌘-attach).
 
 **Scale — one atomic `scaleUnit` action** (not N Transformer bakes):
 `{ ids, factor, origin, distScale }`, uniform only (`distScale` = the
