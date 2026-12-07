@@ -1437,24 +1437,28 @@ function overlapsDeep(a: Box, b: Box): boolean {
   return iw >= Math.min(OVERLAP_DEPTH, Math.min(a.width, b.width) / 2) && ih >= Math.min(OVERLAP_DEPTH, Math.min(a.height, b.height) / 2);
 }
 
+type Seg = [number, number, number, number];
+
 /** A stroke's segments ([x1, y1, x2, y2] each; a lone dot is one zero-length segment). */
-function penSegments(p: FreehandShape): Array<[number, number, number, number]> {
+function penSegments(p: FreehandShape): Seg[] {
   const pts = p.points;
   if (pts.length < 4) return pts.length < 2 ? [] : [[pts[0], pts[1], pts[0], pts[1]]];
-  const out: Array<[number, number, number, number]> = [];
+  const out: Seg[] = [];
   for (let i = 0; i + 3 < pts.length; i += 2) out.push([pts[i], pts[i + 1], pts[i + 2], pts[i + 3]]);
   return out;
 }
 
 /** The part of segment `s` inside the (possibly unbounded) rect, or null (Liang–Barsky). */
-function clipSeg(s: [number, number, number, number], minX: number, minY: number, maxX: number, maxY: number): [number, number, number, number] | null {
-  const [x1, y1, x2, y2] = s;
-  const dx = x2 - x1;
-  const dy = y2 - y1;
+function clipSeg(s: Seg, minX: number, minY: number, maxX: number, maxY: number): Seg | null {
+  const x1 = s[0];
+  const y1 = s[1];
+  const dx = s[2] - x1;
+  const dy = s[3] - y1;
   let t0 = 0;
   let t1 = 1;
-  const edges: Array<[number, number]> = [[-dx, x1 - minX], [dx, maxX - x1], [-dy, y1 - minY], [dy, maxY - y1]];
-  for (const [p, q] of edges) {
+  for (let i = 0; i < 4; i++) {
+    const p = i === 0 ? -dx : i === 1 ? dx : i === 2 ? -dy : dy;
+    const q = i === 0 ? x1 - minX : i === 1 ? maxX - x1 : i === 2 ? y1 - minY : maxY - y1;
     if (p === 0) {
       if (q < 0) return null;
       continue;
@@ -1476,63 +1480,72 @@ function clipSeg(s: [number, number, number, number], minX: number, minY: number
  *  {@link OVERLAP_DEPTH} along one axis (capped at half `b`'s and half the
  *  stroke's extent there). A long diagonal or an L-bracket whose box merely spans
  *  `b` never enters it, and a stroke grazing a corner doesn't reach in. */
-function penOn(p: FreehandShape, b: Box): boolean {
+function penOn(pc: Piece, b: Box): boolean {
+  const h = pc.pen!.strokeWidth / 2;
+  const R = b.x + b.width;
+  const B = b.y + b.height;
+  const tw = Math.min(OVERLAP_DEPTH, b.width / 2, pc.box.width / 2);
+  const th = Math.min(OVERLAP_DEPTH, b.height / 2, pc.box.height / 2);
   let x0 = Infinity;
   let y0 = Infinity;
   let x1 = -Infinity;
   let y1 = -Infinity;
-  for (const s of penSegments(p)) {
-    const c = clipSeg(s, b.x, b.y, b.x + b.width, b.y + b.height);
+  for (const s of pc.segs!) {
+    const c = clipSeg(s, b.x, b.y, R, B);
     if (!c) continue;
     x0 = Math.min(x0, c[0], c[2]);
     y0 = Math.min(y0, c[1], c[3]);
     x1 = Math.max(x1, c[0], c[2]);
     y1 = Math.max(y1, c[1], c[3]);
+    // The clipped ink, padded by half the stroke, measured inside b.
+    if (Math.min(x1 + h, R) - Math.max(x0 - h, b.x) >= tw || Math.min(y1 + h, B) - Math.max(y0 - h, b.y) >= th) return true;
   }
-  if (x0 > x1) return false;
-  const h = p.strokeWidth / 2;
-  const ink = inkBox(p);
-  const iw = Math.min(x1 + h, b.x + b.width) - Math.max(x0 - h, b.x);
-  const ih = Math.min(y1 + h, b.y + b.height) - Math.max(y0 - h, b.y);
-  return iw >= Math.min(OVERLAP_DEPTH, b.width / 2, ink.width / 2) || ih >= Math.min(OVERLAP_DEPTH, b.height / 2, ink.height / 2);
+  return false;
 }
 
-/** Whether `pens` (one unit's strokes, together) ENCIRCLE box `b`: their ink
- *  passes beyond all four of its sides (within its span) — a ring or a multi-
- *  stroke doodle drawn around a shape annotates it and rides it. */
-function encircles(pens: FreehandShape[], b: Box): boolean {
+/** One overlap-capable (non-connector) member: its ink box, plus the stroke and
+ *  its segments when it is a pen. */
+type Piece = { box: Box; pen?: FreehandShape; segs?: Seg[] };
+/** A unit's pieces, and its strokes taken together (their segments and hull) —
+ *  built once per drag ({@link moveClusterIds}). */
+type Ink = { pieces: Piece[]; segs: Seg[]; hull: Box | null };
+
+function unitInk(members: Shape[]): Ink {
+  const pieces: Piece[] = members
+    .filter((sh) => !isConnector(sh))
+    .map((sh) => (sh.type === "pen" ? { box: inkBox(sh), pen: sh, segs: penSegments(sh) } : { box: inkBox(sh) }));
+  const pens = pieces.filter((pc) => pc.pen);
+  return { pieces, segs: pens.flatMap((pc) => pc.segs!), hull: contentBounds(pens.map((pc) => pc.pen!)) };
+}
+
+/** Whether a piece of `u` and a piece of `v` lie on each other: boxes by
+ *  {@link overlapsDeep}; a pen by its ink ({@link penOn}), which the ink-box test
+ *  gates (it is necessary, and cheaper). */
+function liesOn(u: Ink, v: Ink): boolean {
+  return u.pieces.some((a) =>
+    v.pieces.some((b) => overlapsDeep(a.box, b.box) && (!a.pen || penOn(a, b.box)) && (!b.pen || penOn(b, a.box)))
+  );
+}
+
+/** Whether `u`'s strokes, together, ENCIRCLE box `b`: their ink passes beyond
+ *  all four of its sides (within its span) — a ring or a multi-stroke doodle drawn
+ *  around a piece annotates it. */
+function encircles(u: Ink, b: Box): boolean {
+  const H = u.hull;
+  if (!H || H.x > b.x || H.y > b.y || H.x + H.width < b.x + b.width || H.y + H.height < b.y + b.height) return false;
   const R = b.x + b.width;
   const B = b.y + b.height;
-  const sides: Array<[number, number, number, number]> = [
+  const sides: Seg[] = [
     [b.x, -Infinity, R, b.y], // above
     [b.x, B, R, Infinity], // below
     [-Infinity, b.y, b.x, B], // left
     [R, b.y, Infinity, B], // right
   ];
-  return sides.every(([x0, y0, x1, y1]) => pens.some((p) => penSegments(p).some((s) => clipSeg(s, x0, y0, x1, y1))));
+  return sides.every(([x0, y0, x1, y1]) => u.segs.some((s) => clipSeg(s, x0, y0, x1, y1)));
 }
 
-/** A unit's overlap-capable (non-connector) members: their ink boxes, with the
- *  stroke behind each pen box. */
-type Ink = { box: Box; pen?: FreehandShape }[];
-
-/** Whether some piece of unit `u` lies ON some piece of unit `v` (either way):
- *  box pieces by {@link overlapsDeep}; a pen by its ink ({@link penOn}); and a
- *  unit's strokes that together {@link encircles encircle} a piece of the other. */
-function liesOn(u: Ink, v: Ink): boolean {
-  // The ink-box test is necessary for the ink test, so it gates the costlier one.
-  const pair = (a: Ink[number], b: Ink[number]) =>
-    overlapsDeep(a.box, b.box) && (!a.pen || penOn(a.pen, b.box)) && (!b.pen || penOn(b.pen, a.box));
-  if (u.some((a) => v.some((b) => pair(a, b)))) return true;
-  const ring = (pens: Ink, other: Ink) => {
-    const ps = pens.flatMap((a) => (a.pen ? [a.pen] : []));
-    if (!ps.length) return false;
-    const hull = contentBounds(ps)!; // encircling strokes span the box they encircle
-    const spans = (b: Box) => hull.x <= b.x && hull.y <= b.y && hull.x + hull.width >= b.x + b.width && hull.y + hull.height >= b.y + b.height;
-    return other.some((b) => spans(b.box) && encircles(ps, b.box));
-  };
-  return ring(u, v) || ring(v, u);
-}
+/** Whether `u`'s strokes encircle some piece of `v`. */
+const ringsAround = (u: Ink, v: Ink) => v.pieces.some((b) => encircles(u, b.box));
 
 /** Which side/corner of the parent the child is pinned to, by EDGE proximity
  *  (works whether the child sits just inside, straddling, or just outside a
@@ -2140,17 +2153,21 @@ function unitWeight(byId: Map<string, Shape>, memberIds: string[]): number {
  *  a. EXPLICIT followers — units ⌘-attached to U, whatever their weight
  *     (directed: a follower never pulls its target);
  *  b. OVERLAP riders — units with a non-connector member lying ON a member of U
- *     ({@link liesOn}: boxes {@link overlapsDeep}; a stroke by its ink, or
- *     encircling) whose {@link unitWeight} < U's weight - eps: the
+ *     ({@link liesOn}: boxes {@link overlapsDeep}, a stroke by its ink), or
+ *     whose strokes encircle one (either way), whose {@link unitWeight} < U's weight - eps: the
  *     heavier carries the lighter, pairwise. A heavier OR EQUAL unit stays put —
  *     load-bearing: if equals rode, two same-size overlapping pieces would weld
  *     (dragging either moved both). Move such a pair by multi-selecting it;
  *  c. CONTAINED units — fully inside a container member of U ({@link containedIds}),
  *     ungated.
- * The units the SEEDS explicitly follow are never admitted by (b) or (c), from
- * anywhere in the BFS: a follower dragged on its own leaves its target behind
- * even when it overlaps or encloses it (else the pair would weld through
- * geometry). Auto stored edges never drag. Admission is atomic per unit; each
+ * A stroke unit ENCIRCLING U ({@link encircles}) rides only once every unit it
+ * encircles moves: a ring around one card follows it, a frame around a whole
+ * list stays when one line is dragged out.
+ * The units the SEEDS explicitly follow are never admitted by (b) or (c) except
+ * straight from a seed that doesn't follow them: a follower dragged on its own
+ * leaves its target behind even when it, or a third piece it carries, overlaps or
+ * encloses it (else the pair would weld through geometry); a selected frame still
+ * carries a target lying in it. Auto stored edges never drag. Admission is atomic per unit; each
  * unit is visited once (terminates on cyclic `attach` data). Pure; each admitted
  * unit scans only the units not yet admitted, so it is O(admitted × units) and
  * near-linear when a drag carries most of the board.
@@ -2165,20 +2182,28 @@ export function moveClusterIds(shapes: Shape[], seedIds: string[]): string[] {
     if (w === undefined) weights.set(key, (w = unitWeight(byId, units.get(key) ?? [])));
     return w;
   };
-  // Ink boxes of each unit's overlap-capable (non-connector) members.
+  // Each unit's ink and member boxes, built once per drag (not per admitted unit).
   const inkOf = new Map<string, Ink>();
-  // Member bounding boxes per unit, for containment (built once — not per admitted unit).
   const bboxOf = new Map<string, Box[]>();
   for (const [key, memberIds] of units) {
-    const solid = memberIds.map((id) => byId.get(id)!).filter((sh) => !isConnector(sh));
-    inkOf.set(key, solid.map((sh) => (sh.type === "pen" ? { box: inkBox(sh), pen: sh } : { box: inkBox(sh) })));
-    bboxOf.set(key, memberIds.map((id) => boundingBox(byId.get(id)!)));
+    const members = memberIds.map((id) => byId.get(id)!);
+    inkOf.set(key, unitInk(members));
+    bboxOf.set(key, members.map(boundingBox));
   }
+  // The other units a ring unit encircles (lazy): it rides only once all of them move.
+  const encircled = new Map<string, string[]>();
+  const ringFree = (key: string) => {
+    let around = encircled.get(key);
+    if (!around) {
+      const ink = inkOf.get(key)!;
+      encircled.set(key, (around = [...units.keys()].filter((w) => w !== key && ringsAround(ink, inkOf.get(w)!))));
+    }
+    return around.every((w) => cluster.has(w));
+  };
   const cluster = new Set<string>(); // unit keys
   const queue: string[] = [];
-  // Units (b)/(c) may still admit: neither admitted nor a seed's ⌘-target. Each
-  // admitted unit scans only these, so a drag that admits most of the board
-  // (select-all, a background card) stays near-linear.
+  // Units (b)/(c) may still admit. Each admitted unit scans only these, so a drag
+  // that admits most of the board (select-all, a background card) stays near-linear.
   const rest = new Set(units.keys());
   const admit = (key: string) => {
     if (cluster.has(key)) return;
@@ -2190,20 +2215,22 @@ export function moveClusterIds(shapes: Shape[], seedIds: string[]): string[] {
     const seed = byId.get(seedId);
     if (seed) admit(rootUnitKeyOf(seed));
   }
-  for (const key of cluster) for (const t of targets.get(key) ?? []) rest.delete(t);
+  const seeds = new Set(cluster);
+  const seedTargets = new Set<string>();
+  for (const key of seeds) for (const t of targets.get(key) ?? []) seedTargets.add(t);
   for (let qi = 0; qi < queue.length; qi++) {
     const cur = queue[qi];
     for (const f of followers.get(cur) ?? []) admit(f);
-    const curInk = inkOf.get(cur) ?? [];
+    const curInk = inkOf.get(cur)!;
     const curW = weightOf(cur);
     const containers = containerBoxes(byId, units.get(cur) ?? []);
     for (const key of rest) {
+      // A seed's ⌘-target is carried only straight from a seed that doesn't follow it.
+      if (seedTargets.has(key) && (!seeds.has(cur) || targets.get(cur)?.has(key))) continue;
       const ink = inkOf.get(key)!;
       const rides =
-        curInk.length > 0 &&
-        ink.length > 0 &&
         weightOf(key) < curW - CLUSTER_EPS &&
-        liesOn(curInk, ink);
+        (liesOn(curInk, ink) || ringsAround(curInk, ink) || (ringsAround(ink, curInk) && ringFree(key)));
       if (rides || (containers.length > 0 && bboxOf.get(key)!.every((b) => insideAny(b, containers)))) admit(key);
     }
   }

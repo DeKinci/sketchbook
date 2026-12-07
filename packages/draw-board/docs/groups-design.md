@@ -55,7 +55,9 @@ things carry a piece along on a move:
   containment always rides. A pen stroke is judged by its ink, not its box: it
   lies on a piece when the part of it inside that piece reaches in, or when the
   strokes of one unit together encircle it (pass beyond all four sides) — a
-  long diagonal or a bracket whose box merely spans a card doesn't ride it.
+  long diagonal or a bracket whose box merely spans a card doesn't ride it. A
+  ring rides only once everything it encircles moves: a ring around one card
+  follows it; a frame around a list stays when one line is dragged out.
 - **Explicit (⌘/Ctrl) attachment** — a stored `attach` edge flagged
   `explicit`, made by a ⌘/Ctrl-held drop or draw finish against a border (inside
   or outside), a double-click caption, or a migrated label. DIRECTED: the
@@ -82,7 +84,8 @@ rewritten unit-grained. The functions being rewritten, explicitly:
   strokes, so a multi-stroke annotation still rides the shape it's drawn on.
   Equal-size separability law applies at unit grain. The units the SEEDS
   ⌘-follow are never admitted by overlap/containment (a dragged follower leaves
-  its target). `containedIds`: a unit is contained only if ALL members are inside;
+  its target) — except straight from a seed that doesn't follow them (a selected
+  frame still carries a target lying in it). `containedIds`: a unit is contained only if ALL members are inside;
   a unit contains only via its members' boxes (not hull air) — v1: containment
   checks against member boxes individually, containee = whole units.
 - **`reflowAttachments` → moves UNITS rigidly.** When a follower's anchor

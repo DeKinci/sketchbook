@@ -1,5 +1,11 @@
 # markup-board
 
+## 0.3.2
+
+### Patch Changes
+
+- A pen ring or frame rides a piece it encircles only once everything it encircles moves: a frame drawn around a list now stays put when one line is dragged out, while a ring around a single card still follows it. A selected frame carries a ⌘-attached target lying inside it even when that target's follower is selected too. Overlap checks for large stroke groups are faster.
+
 ## 0.3.1
 
 ### Patch Changes

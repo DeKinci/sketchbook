@@ -1182,6 +1182,17 @@ describe("moveClusterIds — ⌘-followers follow, overlap rides, contents ride"
     expect(clusterOf([g(pen), dot, card], ["p"]).has("card")).toBe(rides);
   });
 
+  it("6c. a ring rides only once everything it encircles moves: a frame around a list stays when one line leaves", () => {
+    const lines = ["milk", "eggs and bread", "tea"].map((w, i) => text(`l${i}`, { x: 20, y: 20 + i * 18, text: w, fontSize: 18 }));
+    const frame: Shape = { id: "F", type: "pen", stroke: "#000", strokeWidth: 3, points: [0, 0, 300, 0, 300, 100, 0, 100, 0, 0] };
+    for (const l of lines) expect(clusterOf([...lines, frame], [l.id])).toEqual(new Set([l.id]));
+    expect(clusterOf([...lines, frame], lines.map((l) => l.id)).has("F")).toBe(true);
+    // A ring around a card AND the sticker riding it moves with the card.
+    const card = box("card", { x: 20, y: 20, width: 200, height: 60 });
+    const sticker = box("st", { x: 30, y: 30, width: 30, height: 30 });
+    expect(clusterOf([frame, sticker, card], ["card"])).toEqual(new Set(["card", "st", "F"]));
+  });
+
   it("6b. a ⌘-edge cycle terminates", () => {
     const A = box("A", { x: 0, y: 0, width: 100, height: 100, attach: att("B") });
     const B = box("B", { x: 300, y: 0, width: 100, height: 100, attach: att("A") });
@@ -1224,6 +1235,12 @@ describe("moveClusterIds — ⌘-followers follow, overlap rides, contents ride"
     const X = box("X", { x: 10, y: 10, width: 100, height: 100 }); // overlaps F and T, F > X > T
     expect(clusterOf([F, T, X], ["F"])).toEqual(new Set(["F", "X"]));
     expect(clusterOf([F, T, X], ["T"])).toEqual(new Set(["T", "F", "X"])); // the target still brings it (and its contents)
+    // A selected frame holding the target still carries it when its follower is selected too.
+    const C = box("C", { x: 0, y: 0, width: 200, height: 200 });
+    const T2 = box("T2", { x: 50, y: 50, width: 40, height: 40 });
+    const F2 = box("F2", { x: 300, y: 50, width: 40, height: 40, attach: att("T2") });
+    expect(clusterOf([C, T2, F2], ["C", "F2"])).toEqual(new Set(["C", "T2", "F2"]));
+    expect(clusterOf([C, T2, F2], ["F2"])).toEqual(new Set(["F2"]));
   });
 });
 
