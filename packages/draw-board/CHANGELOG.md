@@ -1,5 +1,16 @@
 # markup-board
 
+## 0.3.0
+
+### Minor Changes
+
+- Glue no longer sticks pieces together just because they touch. A list of separate text lines, or cards lying edge to edge, now move independently.
+
+  - **Overlap rides.** A lighter piece lying on a heavier one rides it when the heavier one is dragged. "Lying on" means reaching at least `OVERLAP_DEPTH` (12 logical px, newly exported) into it on both axes, or half the narrower piece's size on that axis if that is smaller. This is computed from geometry at drag start and never stored. Equal-size pieces stay independent, and fully contained pieces still always ride.
+  - **⌘/Ctrl attaches.** Holding ⌘ (Ctrl on Windows/Linux) while dropping a dragged piece, finishing a draw, or placing a text or image attaches it to a border it touches, inside or outside. The edge glow shows only while the modifier is held. ⌘/Ctrl-click on a group member still deep-selects, because the modifier is read during the drag and at release, never at pointer-down.
+  - **An attached piece follows its target whatever their sizes.** Dragging the target brings it along. Dropped back within reach of the same target without the modifier, it stays attached. Dragged out of reach, it detaches.
+  - **Model.** `Attach` gains `explicit?: true`, and only explicit edges drag. Unflagged edges (a text fully inside a container, or glue saved by older versions) never drag; older glue is dropped the next time its piece is moved. `attachAt` takes a 4th `explicit` argument: without it, only the text-inside bond is detected. `endDraw`, `reattach` and `addShapes` take `explicitAttach`, and `reattach` also takes `seedIds` (the pieces actually dragged). Double-click captions and migrated labels are explicit.
+
 ## 0.2.0
 
 ### Minor Changes

@@ -450,7 +450,7 @@ test("text width-resize reflows LIVE (glyphs unscaled), and the side-handle pair
   expect(await anchors()).toEqual(["middle-left", "middle-right"]);
 });
 
-test("glue preview is bond-specific: the pinned edge lights up, an ellipse arcs, an endpoint bind frames the body, containment stays silent", async ({ page }) => {
+test("glue preview is bond-specific and ⌘/Ctrl-gated: the pinned edge lights up only with the modifier, an ellipse arcs, an endpoint bind frames the body, containment stays silent", async ({ page }) => {
   await openSeeded(page, [
     rect("A", 100, 100, 120, 80), // edge target — right edge x=220, v-center 140
     { id: "E", type: "ellipse", stroke: "#e5484d", strokeWidth: 3, x: 400, y: 100, width: 120, height: 80 }, // arc target
@@ -482,27 +482,40 @@ test("glue preview is bond-specific: the pinned edge lights up, an ellipse arcs,
       };
     });
 
-  // Dragging D against A's RIGHT edge lights ONLY that edge — a vertical
-  // segment hugging x=220 — never the whole frame.
+  const dAttach = async () => ((await stored(page))[0].doc.shapes as { id: string; attach?: { id: string; explicit?: boolean } }[]).find((sh) => sh.id === "D")?.attach;
+
+  // Dragging D against A's RIGHT edge WITHOUT the modifier lights nothing —
+  // touching never glues by itself.
   await drag({ x: 320, y: 140 }, { x: 250, y: 140 }); // D.x 300 → 230, left edge 10px off A's right
-  await expect.poll(async () => (await glue()).edge.length).toBe(1);
+  await page.waitForTimeout(150);
   let g = await glue();
+  expect(g.edge.length + g.arc.length + g.body.length).toBe(0);
+  // Holding ⌘/Ctrl mid-drag lights ONLY that edge — a vertical segment
+  // hugging x=220 — never the whole frame.
+  await page.keyboard.down("Control");
+  await expect.poll(async () => (await glue()).edge.length).toBe(1);
+  g = await glue();
   expect(g.body.length + g.arc.length).toBe(0);
   expect(g.edge[0]).toHaveLength(4); // one edge, not a corner polyline
   expect(g.edge[0][0]).toBeCloseTo(g.edge[0][2], 5); // vertical
   expect(Math.abs(g.edge[0][0] - 220)).toBeLessThanOrEqual(8); // hugging A's right edge (+ screen pad)
-  await page.mouse.up(); // D glues to A
+  await page.mouse.up(); // D attaches to A (explicitly)
+  await page.keyboard.up("Control");
+  await expect.poll(dAttach).toMatchObject({ id: "A", explicit: true });
 
-  // Dragging D against the ELLIPSE arcs its border around the bond angle
-  // (leftmost point ≈ (400, 140) for an approach from the left).
+  // Dragging D against the ELLIPSE with ⌘/Ctrl arcs its border around the bond
+  // angle (leftmost point ≈ (400, 140) for an approach from the left).
   await drag({ x: 250, y: 140 }, { x: 375, y: 140 }); // D.x 230 → 355, right edge 5px off E's left
+  await page.keyboard.down("Control");
   await expect.poll(async () => (await glue()).arc.length).toBe(1);
   g = await glue();
   expect(g.edge.length).toBe(0);
   const arc = g.arc[0];
   expect(Math.abs(arc[24] - 400)).toBeLessThanOrEqual(8); // arc midpoint at the bond spot…
   expect(Math.abs(arc[25] - 140)).toBeLessThanOrEqual(2); // …on the horizontal axis
-  await page.mouse.up(); // D re-glues to E, radially
+  await page.mouse.up(); // D re-attaches to E, radially
+  await page.keyboard.up("Control");
+  await expect.poll(dAttach).toMatchObject({ id: "E", explicit: true });
 
   // Dragging the TEXT into the container's middle bonds by CONTAINMENT — the
   // bond is real (persisted on drop) but the chrome stays SILENT: the text is
@@ -530,10 +543,13 @@ test("glue preview is bond-specific: the pinned edge lights up, an ellipse arcs,
   await page.mouse.up();
 
   // Hovering with the RECT tool near a border previews the edge it would pin
-  // to; the deep interior is mere containment — silent.
+  // to — only while ⌘/Ctrl is held; the deep interior is mere containment — silent.
   await page.keyboard.press("1"); // arm the shape cluster (rect)
   const nearEdge = toScreen({ x: 215, y: 140 }); // 5px inside A's right edge
   await page.mouse.move(nearEdge.x, nearEdge.y);
+  await page.waitForTimeout(150);
+  expect((await glue()).edge.length).toBe(0);
+  await page.keyboard.down("Control");
   await expect.poll(async () => (await glue()).edge.length).toBe(1);
   g = await glue();
   expect(g.edge[0][0]).toBeCloseTo(g.edge[0][2], 5); // the right edge again
@@ -544,6 +560,66 @@ test("glue preview is bond-specific: the pinned edge lights up, an ellipse arcs,
     const q = await glue();
     return q.edge.length + q.arc.length + q.body.length;
   }).toBe(0);
+  await page.keyboard.up("Control");
+});
+
+test("glue: a list of touching text lines drags one line at a time; a ⌘/Ctrl-dropped piece follows its (smaller) target; dragged away alone it detaches", async ({ page }) => {
+  // Six separate 18px lines, different widths, slightly misaligned, each
+  // overlapping the next by 4px — the person's list.
+  const words = ["groceries", "milk", "eggs and a loaf of bread", "-", "tea", "a much longer line about apples"];
+  const lines = words.map((w, i) => ({ id: `l${i}`, type: "text", stroke: "#e5484d", strokeWidth: 3, x: 100 + (i % 2) * 3, y: 60 + i * 14, fontSize: 18, text: w }));
+  await openSeeded(page, [...lines, rect("big", 420, 300, 200, 150), rect("tag", 400, 200, 30, 20)]);
+  const box = (await page.locator(".konvajs-content").boundingBox())!;
+  const cam = await page.evaluate(() => {
+    const s = (window as unknown as { Konva: { stages: { x(): number; y(): number; scaleX(): number }[] } }).Konva.stages.at(-1)!;
+    return { x: s.x(), y: s.y(), scale: s.scaleX() };
+  });
+  const toScreen = (pt: { x: number; y: number }) => ({ x: box.x + cam.x + pt.x * cam.scale, y: box.y + cam.y + pt.y * cam.scale });
+  const drag = async (from: { x: number; y: number }, to: { x: number; y: number }, glue = false) => {
+    const a = toScreen(from);
+    const b = toScreen(to);
+    await page.mouse.move(a.x, a.y);
+    await page.mouse.down();
+    if (glue) await page.keyboard.down("Control");
+    await page.mouse.move(b.x, b.y, { steps: 6 });
+    await page.mouse.up();
+    if (glue) await page.keyboard.up("Control");
+  };
+  type S = { id: string; x: number; y: number; attach?: { id: string; explicit?: boolean } };
+  const all = async () => (await stored(page))[0].doc.shapes as S[];
+  const at = async (id: string) => (await all()).find((sh) => sh.id === id)!;
+
+  // (Centerline snapping may nudge a drop by up to its 6px threshold.)
+  const near = (a: number, b: number) => Math.abs(a - b) <= 6;
+  // Drag the LONGEST line (l5) right by 200: only it moves.
+  const before = await all();
+  const l5x = before.find((sh) => sh.id === "l5")!.x;
+  await drag({ x: 110, y: 60 + 5 * 14 + 9 }, { x: 310, y: 60 + 5 * 14 + 9 });
+  await expect.poll(async () => near((await at("l5")).x, l5x + 200)).toBe(true);
+  for (const sh of before.filter((s) => s.id.startsWith("l") && s.id !== "l5")) expect(await at(sh.id)).toMatchObject({ x: sh.x, y: sh.y });
+
+  // Drag a middle line (l2) down by 100: only it moves.
+  await drag({ x: 110, y: 60 + 2 * 14 + 9 }, { x: 110, y: 160 + 2 * 14 + 9 });
+  await expect.poll(async () => near((await at("l2")).y, 60 + 2 * 14 + 100)).toBe(true);
+  for (const sh of before.filter((s) => ["l0", "l1", "l3", "l4"].includes(s.id))) expect(await at(sh.id)).toMatchObject({ x: sh.x, y: sh.y });
+
+  // ⌘/Ctrl-drop the BIG card against the small tag's bottom edge: big now follows tag.
+  await drag({ x: 520, y: 375 }, { x: 500, y: 295 }, true); // big.y 300 → 220, top edge at tag's bottom
+  await expect.poll(async () => (await at("big")).attach).toMatchObject({ id: "tag", explicit: true });
+  const bigBefore = await at("big");
+  const tagBefore = await at("tag");
+  await drag({ x: 415, y: 210 }, { x: 315, y: 210 }); // drag the tag left by ~100
+  await expect.poll(async () => near((await at("tag")).x, tagBefore.x - 100)).toBe(true);
+  const tagAfter = await at("tag");
+  const bigAfter = await at("big");
+  // The bigger follower came along by exactly the tag's move.
+  expect(bigAfter.x - bigBefore.x).toBeCloseTo(tagAfter.x - tagBefore.x, 5);
+  expect(bigAfter.y - bigBefore.y).toBeCloseTo(tagAfter.y - tagBefore.y, 5);
+
+  // Dragging the follower away alone (no modifier) moves only it and detaches it.
+  await drag({ x: bigAfter.x + 100, y: bigAfter.y + 100 }, { x: bigAfter.x + 100, y: bigAfter.y + 260 });
+  await expect.poll(async () => (await at("big")).attach).toBeUndefined();
+  expect(await at("tag")).toMatchObject({ x: tagAfter.x, y: tagAfter.y });
 });
 
 test("a selected arrow's endpoint handles re-aim one end and rebind it (glow while dragging, one undo step); the body still moves whole", async ({ page }) => {
@@ -839,8 +915,8 @@ test("a text glued ABOVE a shape grows UPWARD — the edit field live, the commi
   // 29.016×18 (block y∈[170,188], 12px above the parent — inside glue range).
   await openSeeded(page, [
     rect("p", 100, 200, 160, 80),
-    { id: "t", type: "text", stroke: "#e5484d", strokeWidth: 3, x: 120, y: 170, fontSize: 18, text: "cap", attach: { id: "p", kind: "box", ax: 0.5, ay: 0, dx: -45.5, dy: -21 } },
-    rect("c", 150, 130, 30, 20, { attach: { id: "t", kind: "box", ax: 0.5, ay: 0, dx: 30.5, dy: -30 } }),
+    { id: "t", type: "text", stroke: "#e5484d", strokeWidth: 3, x: 120, y: 170, fontSize: 18, text: "cap", attach: { id: "p", kind: "box", ax: 0.5, ay: 0, dx: -45.5, dy: -21, explicit: true } },
+    rect("c", 150, 130, 30, 20, { attach: { id: "t", kind: "box", ax: 0.5, ay: 0, dx: 30.5, dy: -30, explicit: true } }),
   ]);
   const box = (await page.locator(".konvajs-content").boundingBox())!;
   const cam = await page.evaluate(() => {
@@ -1382,13 +1458,17 @@ test.describe("shape grouping (⌘G end-to-end)", () => {
     return { x: box.x + pt.x * cam.scale + cam.x, y: box.y + pt.y * cam.scale + cam.y };
   }
 
-  async function dragLogical(page: Page, from: { x: number; y: number }, to: { x: number; y: number }) {
+  /** `glue` holds ⌘/Ctrl DURING the drag and at the drop (pressed after the
+   *  pointer-down, like a person reaching for it mid-drag) — the explicit attach. */
+  async function dragLogical(page: Page, from: { x: number; y: number }, to: { x: number; y: number }, glue = false) {
     const a = await toScreen(page, from);
     const b = await toScreen(page, to);
     await page.mouse.move(a.x, a.y);
     await page.mouse.down();
+    if (glue) await page.keyboard.down("Control");
     await page.mouse.move(b.x, b.y, { steps: 8 });
     await page.mouse.up();
+    if (glue) await page.keyboard.up("Control");
   }
 
   const doc = async (page: Page) => (await stored(page))[0].doc as { shapes: Record<string, any>[] };
@@ -1427,8 +1507,8 @@ test.describe("shape grouping (⌘G end-to-end)", () => {
     await expect.poll(async () => (await shape(page, "r1")).x).toBe(220);
     expect(await shape(page, "r2")).toMatchObject({ x: 340, y: 130 });
 
-    // Glue IN: drop `out` snug under member r2 → an inbound edge onto the unit…
-    await dragLogical(page, { x: 430, y: 340 }, { x: 380, y: 215 });
+    // Glue IN: ⌘/Ctrl-drop `out` snug under member r2 → an inbound edge onto the unit…
+    await dragLogical(page, { x: 430, y: 340 }, { x: 380, y: 215 }, true);
     await expect.poll(async () => (await shape(page, "out")).attach?.id).toBe("r2");
     // …so the follower rides the next whole-group drag.
     const outBefore = await shape(page, "out");

@@ -1427,7 +1427,7 @@ function inkBox(sh: Shape): Box {
 
 /** Whether two pieces overlap deep enough for the lighter to ride the heavier
  *  ({@link OVERLAP_DEPTH}, capped per axis). */
-export function overlapsDeep(a: Box, b: Box): boolean {
+function overlapsDeep(a: Box, b: Box): boolean {
   const iw = Math.min(a.x + a.width, b.x + b.width) - Math.max(a.x, b.x);
   const ih = Math.min(a.y + a.height, b.y + b.height) - Math.max(a.y, b.y);
   if (iw <= 0 || ih <= 0) return false;
