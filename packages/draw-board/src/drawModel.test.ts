@@ -1187,6 +1187,13 @@ describe("moveClusterIds — ⌘-followers follow, overlap rides, contents ride"
     const frame: Shape = { id: "F", type: "pen", stroke: "#000", strokeWidth: 3, points: [0, 0, 300, 0, 300, 100, 0, 100, 0, 0] };
     for (const l of lines) expect(clusterOf([...lines, frame], [l.id])).toEqual(new Set([l.id]));
     expect(clusterOf([...lines, frame], lines.map((l) => l.id)).has("F")).toBe(true);
+    // Snug: a frame whose top stroke runs along the first line, and a ring around
+    // the middle line reaching into its neighbours — neither rides a line it crosses.
+    const snug: Shape = { ...frame, id: "S", points: [10, 22, 300, 22, 300, 80, 10, 80, 10, 22] };
+    expect(clusterOf([...lines, snug], ["l0"])).toEqual(new Set(["l0"]));
+    const mid: Shape = { ...frame, id: "M", points: [10, 28, 200, 28, 200, 65, 10, 65, 10, 28] };
+    for (const l of ["l0", "l2"]) expect(clusterOf([...lines, mid], [l])).toEqual(new Set([l]));
+    expect(clusterOf([...lines, mid], ["l1"])).toEqual(new Set(["l1", "M"]));
     // A ring around a card AND the sticker riding it moves with the card.
     const card = box("card", { x: 20, y: 20, width: 200, height: 60 });
     const sticker = box("st", { x: 30, y: 30, width: 30, height: 30 });

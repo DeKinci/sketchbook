@@ -57,7 +57,8 @@ things carry a piece along on a move:
   strokes of one unit together encircle it (pass beyond all four sides) — a
   long diagonal or a bracket whose box merely spans a card doesn't ride it. A
   ring rides only once everything it encircles moves: a ring around one card
-  follows it; a frame around a list stays when one line is dragged out.
+  follows it; a frame around a list stays when one line is dragged out, even
+  where its stroke crosses that line.
 - **Explicit (⌘/Ctrl) attachment** — a stored `attach` edge flagged
   `explicit`, made by a ⌘/Ctrl-held drop or draw finish against a border (inside
   or outside), a double-click caption, or a migrated label. DIRECTED: the

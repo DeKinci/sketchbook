@@ -2160,9 +2160,10 @@ function unitWeight(byId: Map<string, Shape>, memberIds: string[]): number {
  *     (dragging either moved both). Move such a pair by multi-selecting it;
  *  c. CONTAINED units — fully inside a container member of U ({@link containedIds}),
  *     ungated.
- * A stroke unit ENCIRCLING U ({@link encircles}) rides only once every unit it
- * encircles moves: a ring around one card follows it, a frame around a whole
- * list stays when one line is dragged out.
+ * A stroke unit that ENCIRCLES other units ({@link encircles}) rides — whether
+ * it encircles U or merely crosses it — only once every unit it encircles moves:
+ * a ring around one card follows it, a frame around a whole list stays when one
+ * line is dragged out, even when its stroke runs across that line.
  * The units the SEEDS explicitly follow are never admitted by (b) or (c) except
  * straight from a seed that doesn't follow them: a follower dragged on its own
  * leaves its target behind even when it, or a third piece it carries, overlaps or
@@ -2190,14 +2191,14 @@ export function moveClusterIds(shapes: Shape[], seedIds: string[]): string[] {
     inkOf.set(key, unitInk(members));
     bboxOf.set(key, members.map(boundingBox));
   }
-  // The other units a ring unit encircles (lazy): it rides only once all of them move.
+  // The other units a ring unit encircles (lazy): it rides — by any route but
+  // containment — only once all of them move.
   const encircled = new Map<string, string[]>();
   const ringFree = (key: string) => {
+    const ink = inkOf.get(key)!;
+    if (!ink.hull) return true; // no strokes, no ring
     let around = encircled.get(key);
-    if (!around) {
-      const ink = inkOf.get(key)!;
-      encircled.set(key, (around = [...units.keys()].filter((w) => w !== key && ringsAround(ink, inkOf.get(w)!))));
-    }
+    if (!around) encircled.set(key, (around = [...units.keys()].filter((w) => w !== key && ringsAround(ink, inkOf.get(w)!))));
     return around.every((w) => cluster.has(w));
   };
   const cluster = new Set<string>(); // unit keys
@@ -2230,7 +2231,8 @@ export function moveClusterIds(shapes: Shape[], seedIds: string[]): string[] {
       const ink = inkOf.get(key)!;
       const rides =
         weightOf(key) < curW - CLUSTER_EPS &&
-        (liesOn(curInk, ink) || ringsAround(curInk, ink) || (ringsAround(ink, curInk) && ringFree(key)));
+        (liesOn(curInk, ink) || ringsAround(curInk, ink) || ringsAround(ink, curInk)) &&
+        ringFree(key);
       if (rides || (containers.length > 0 && bboxOf.get(key)!.every((b) => insideAny(b, containers)))) admit(key);
     }
   }
