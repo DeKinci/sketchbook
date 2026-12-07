@@ -1437,6 +1437,103 @@ function overlapsDeep(a: Box, b: Box): boolean {
   return iw >= Math.min(OVERLAP_DEPTH, Math.min(a.width, b.width) / 2) && ih >= Math.min(OVERLAP_DEPTH, Math.min(a.height, b.height) / 2);
 }
 
+/** A stroke's segments ([x1, y1, x2, y2] each; a lone dot is one zero-length segment). */
+function penSegments(p: FreehandShape): Array<[number, number, number, number]> {
+  const pts = p.points;
+  if (pts.length < 4) return pts.length < 2 ? [] : [[pts[0], pts[1], pts[0], pts[1]]];
+  const out: Array<[number, number, number, number]> = [];
+  for (let i = 0; i + 3 < pts.length; i += 2) out.push([pts[i], pts[i + 1], pts[i + 2], pts[i + 3]]);
+  return out;
+}
+
+/** The part of segment `s` inside the (possibly unbounded) rect, or null (Liang–Barsky). */
+function clipSeg(s: [number, number, number, number], minX: number, minY: number, maxX: number, maxY: number): [number, number, number, number] | null {
+  const [x1, y1, x2, y2] = s;
+  const dx = x2 - x1;
+  const dy = y2 - y1;
+  let t0 = 0;
+  let t1 = 1;
+  const edges: Array<[number, number]> = [[-dx, x1 - minX], [dx, maxX - x1], [-dy, y1 - minY], [dy, maxY - y1]];
+  for (const [p, q] of edges) {
+    if (p === 0) {
+      if (q < 0) return null;
+      continue;
+    }
+    const r = q / p;
+    if (p < 0) {
+      if (r > t1) return null;
+      if (r > t0) t0 = r;
+    } else {
+      if (r < t0) return null;
+      if (r < t1) t1 = r;
+    }
+  }
+  return [x1 + t0 * dx, y1 + t0 * dy, x1 + t1 * dx, y1 + t1 * dy];
+}
+
+/** Whether a pen stroke's INK (not just its bounding box — the caller gates on
+ *  that) lies on box `b`: the part of the stroke inside `b` reaches
+ *  {@link OVERLAP_DEPTH} along one axis (capped at half `b`'s and half the
+ *  stroke's extent there). A long diagonal or an L-bracket whose box merely spans
+ *  `b` never enters it, and a stroke grazing a corner doesn't reach in. */
+function penOn(p: FreehandShape, b: Box): boolean {
+  let x0 = Infinity;
+  let y0 = Infinity;
+  let x1 = -Infinity;
+  let y1 = -Infinity;
+  for (const s of penSegments(p)) {
+    const c = clipSeg(s, b.x, b.y, b.x + b.width, b.y + b.height);
+    if (!c) continue;
+    x0 = Math.min(x0, c[0], c[2]);
+    y0 = Math.min(y0, c[1], c[3]);
+    x1 = Math.max(x1, c[0], c[2]);
+    y1 = Math.max(y1, c[1], c[3]);
+  }
+  if (x0 > x1) return false;
+  const h = p.strokeWidth / 2;
+  const ink = inkBox(p);
+  const iw = Math.min(x1 + h, b.x + b.width) - Math.max(x0 - h, b.x);
+  const ih = Math.min(y1 + h, b.y + b.height) - Math.max(y0 - h, b.y);
+  return iw >= Math.min(OVERLAP_DEPTH, b.width / 2, ink.width / 2) || ih >= Math.min(OVERLAP_DEPTH, b.height / 2, ink.height / 2);
+}
+
+/** Whether `pens` (one unit's strokes, together) ENCIRCLE box `b`: their ink
+ *  passes beyond all four of its sides (within its span) — a ring or a multi-
+ *  stroke doodle drawn around a shape annotates it and rides it. */
+function encircles(pens: FreehandShape[], b: Box): boolean {
+  const R = b.x + b.width;
+  const B = b.y + b.height;
+  const sides: Array<[number, number, number, number]> = [
+    [b.x, -Infinity, R, b.y], // above
+    [b.x, B, R, Infinity], // below
+    [-Infinity, b.y, b.x, B], // left
+    [R, b.y, Infinity, B], // right
+  ];
+  return sides.every(([x0, y0, x1, y1]) => pens.some((p) => penSegments(p).some((s) => clipSeg(s, x0, y0, x1, y1))));
+}
+
+/** A unit's overlap-capable (non-connector) members: their ink boxes, with the
+ *  stroke behind each pen box. */
+type Ink = { box: Box; pen?: FreehandShape }[];
+
+/** Whether some piece of unit `u` lies ON some piece of unit `v` (either way):
+ *  box pieces by {@link overlapsDeep}; a pen by its ink ({@link penOn}); and a
+ *  unit's strokes that together {@link encircles encircle} a piece of the other. */
+function liesOn(u: Ink, v: Ink): boolean {
+  // The ink-box test is necessary for the ink test, so it gates the costlier one.
+  const pair = (a: Ink[number], b: Ink[number]) =>
+    overlapsDeep(a.box, b.box) && (!a.pen || penOn(a.pen, b.box)) && (!b.pen || penOn(b.pen, a.box));
+  if (u.some((a) => v.some((b) => pair(a, b)))) return true;
+  const ring = (pens: Ink, other: Ink) => {
+    const ps = pens.flatMap((a) => (a.pen ? [a.pen] : []));
+    if (!ps.length) return false;
+    const hull = contentBounds(ps)!; // encircling strokes span the box they encircle
+    const spans = (b: Box) => hull.x <= b.x && hull.y <= b.y && hull.x + hull.width >= b.x + b.width && hull.y + hull.height >= b.y + b.height;
+    return other.some((b) => spans(b.box) && encircles(ps, b.box));
+  };
+  return ring(u, v) || ring(v, u);
+}
+
 /** Which side/corner of the parent the child is pinned to, by EDGE proximity
  *  (works whether the child sits just inside, straddling, or just outside a
  *  parent edge — not a center-position band). ax/ay ∈ {0, 0.5, 1}; 0.5 = not
@@ -2043,7 +2140,8 @@ function unitWeight(byId: Map<string, Shape>, memberIds: string[]): number {
  *  a. EXPLICIT followers — units ⌘-attached to U, whatever their weight
  *     (directed: a follower never pulls its target);
  *  b. OVERLAP riders — units with a non-connector member lying ON a member of U
- *     ({@link overlapsDeep}) whose {@link unitWeight} < U's weight - eps: the
+ *     ({@link liesOn}: boxes {@link overlapsDeep}; a stroke by its ink, or
+ *     encircling) whose {@link unitWeight} < U's weight - eps: the
  *     heavier carries the lighter, pairwise. A heavier OR EQUAL unit stays put —
  *     load-bearing: if equals rode, two same-size overlapping pieces would weld
  *     (dragging either moved both). Move such a pair by multi-selecting it;
@@ -2068,11 +2166,12 @@ export function moveClusterIds(shapes: Shape[], seedIds: string[]): string[] {
     return w;
   };
   // Ink boxes of each unit's overlap-capable (non-connector) members.
-  const inkOf = new Map<string, Box[]>();
+  const inkOf = new Map<string, Ink>();
   // Member bounding boxes per unit, for containment (built once — not per admitted unit).
   const bboxOf = new Map<string, Box[]>();
   for (const [key, memberIds] of units) {
-    inkOf.set(key, memberIds.map((id) => byId.get(id)!).filter((sh) => !isConnector(sh)).map(inkBox));
+    const solid = memberIds.map((id) => byId.get(id)!).filter((sh) => !isConnector(sh));
+    inkOf.set(key, solid.map((sh) => (sh.type === "pen" ? { box: inkBox(sh), pen: sh } : { box: inkBox(sh) })));
     bboxOf.set(key, memberIds.map((id) => boundingBox(byId.get(id)!)));
   }
   const cluster = new Set<string>(); // unit keys
@@ -2104,7 +2203,7 @@ export function moveClusterIds(shapes: Shape[], seedIds: string[]): string[] {
         curInk.length > 0 &&
         ink.length > 0 &&
         weightOf(key) < curW - CLUSTER_EPS &&
-        ink.some((v) => curInk.some((u) => overlapsDeep(u, v)));
+        liesOn(curInk, ink);
       if (rides || (containers.length > 0 && bboxOf.get(key)!.every((b) => insideAny(b, containers)))) admit(key);
     }
   }

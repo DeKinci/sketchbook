@@ -1,5 +1,11 @@
 # markup-board
 
+## 0.3.1
+
+### Patch Changes
+
+- Overlap riding judges a pen stroke by its ink, not its bounding box. A long diagonal, an L-bracket or a stroke grazing a corner no longer rides a card that its box merely spans; a stroke crossing a piece, or strokes encircling it (a ring, a multi-stroke doodle), still ride. Starting a drag that carries most of a large board is fast again (it had become quadratic in the number of pieces).
+
 ## 0.3.0
 
 ### Minor Changes

@@ -52,7 +52,10 @@ things carry a piece along on a move:
 - **Overlap riding** — geometric, never stored: a piece lying ON another
   (reaching ≥ `OVERLAP_DEPTH` = 12 logical px into it on both axes, capped per
   axis at half the narrower piece) rides it when the other is heavier; full
-  containment always rides.
+  containment always rides. A pen stroke is judged by its ink, not its box: it
+  lies on a piece when the part of it inside that piece reaches in, or when the
+  strokes of one unit together encircle it (pass beyond all four sides) — a
+  long diagonal or a bracket whose box merely spans a card doesn't ride it.
 - **Explicit (⌘/Ctrl) attachment** — a stored `attach` edge flagged
   `explicit`, made by a ⌘/Ctrl-held drop or draw finish against a border (inside
   or outside), a double-click caption, or a migrated label. DIRECTED: the

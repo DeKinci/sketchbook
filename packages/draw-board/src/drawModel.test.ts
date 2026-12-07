@@ -1164,6 +1164,24 @@ describe("moveClusterIds — ⌘-followers follow, overlap rides, contents ride"
     expect(clusterOf([R, scribble], ["sc"])).toEqual(new Set(["sc"]));
   });
 
+  // A stroke is judged by its INK, not its bounding box: one whose box spans a
+  // card it never touches stays put; one crossing it rides.
+  it.each([
+    ["a long diagonal past it", [0, 0, 400, 400], false],
+    ["an L-bracket around its corner", [280, 0, 400, 0, 400, 100], false],
+    ["a stroke grazing its corner", [355, 0, 405, 50], false],
+    ["a stroke crossing it", [250, 40, 420, 40], true],
+    ["an open U around it (3 sides)", [290, 0, 290, 80, 390, 80, 390, 0], false],
+  ] as const)("6a. a pen stroke — %s — rides the card by its ink, not its box", (_, points, rides) => {
+    const card = box("card", { x: 300, y: 20, width: 80, height: 40 });
+    const pen: Shape = { id: "p", type: "pen", stroke: "#000", strokeWidth: 3, points: [...points] };
+    expect(clusterOf([card, pen], ["card"]).has("p")).toBe(rides);
+    // A manual group's stroke carries by its ink the same way (mass from the group).
+    const g = (sh: Shape): Shape => ({ ...sh, groupPath: ["g"] });
+    const dot = box("dot", { x: 0, y: 300, width: 400, height: 2, groupPath: ["g"] });
+    expect(clusterOf([g(pen), dot, card], ["p"]).has("card")).toBe(rides);
+  });
+
   it("6b. a ⌘-edge cycle terminates", () => {
     const A = box("A", { x: 0, y: 0, width: 100, height: 100, attach: att("B") });
     const B = box("B", { x: 300, y: 0, width: 100, height: 100, attach: att("A") });
